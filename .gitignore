@@ -1,5 +1,31 @@
+# Virtual Environment
 venv/
+.venv/
+
+# Environment Variables
+.env
+
+# IDE Settings
+.vscode/
+.idea/
+
+# Testing & Coverage
 .pytest_cache/
+.coverage
+htmlcov/
+
+# Python Cache
 __pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Database
 *.db
+
+# Tooling
 .superpowers/
+
+# Notebooks & Miscellaneous
+.ipynb_checkpoints/
+.mypy_cache/
