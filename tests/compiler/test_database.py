@@ -1,0 +1,116 @@
+import os
+import sqlite3
+import pytest
+from src.compiler.database import WikiDatabase
+
+@pytest.fixture
+def temp_db(tmp_path):
+    db_path = tmp_path / "test_llm_wiki.db"
+    with WikiDatabase(str(db_path)) as db:
+        yield db
+
+def test_db_initialization(temp_db):
+    # 데이터베이스 테이블들이 정상적으로 생성되었는지 검사
+    conn = temp_db.conn
+    cursor = conn.cursor()
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+    tables = [row[0] for row in cursor.fetchall()]
+    assert "sources" in tables
+    assert "documents" in tables
+    assert "links" in tables
+
+def test_source_hash_operations(temp_db):
+    # 소스 파일 해시값 추가 및 조회 테스트
+    temp_db.upsert_source("raw_sources/doc1.txt", "hash123")
+    hash_val = temp_db.get_source_hash("raw_sources/doc1.txt")
+    assert hash_val == "hash123"
+
+    # 해시값 업데이트 테스트
+    temp_db.upsert_source("raw_sources/doc1.txt", "hash456")
+    hash_val = temp_db.get_source_hash("raw_sources/doc1.txt")
+    assert hash_val == "hash456"
+
+def test_document_and_links(temp_db):
+    # 문서 생성 및 문서 간 링크 기록 테스트
+    doc1_id = temp_db.upsert_document("LLM_Agent", "wiki/LLM_Agent.md", "LLM 에이전트 설명", 0)
+    doc2_id = temp_db.upsert_document("RAG", "wiki/RAG.md", "RAG 설명", 0)
+    
+    assert doc1_id is not None
+    assert doc2_id is not None
+
+    # 링크 추가
+    temp_db.add_link(doc1_id, doc2_id)
+    
+    # 백링크 조회 테스트
+    backlinks = temp_db.get_backlinks(doc2_id)
+    assert len(backlinks) == 1
+    assert backlinks[0]["title"] == "LLM_Agent"
+
+def test_clear_document_links(temp_db):
+    doc1_id = temp_db.upsert_document("Doc1", "wiki/Doc1.md", "Content 1", 0)
+    doc2_id = temp_db.upsert_document("Doc2", "wiki/Doc2.md", "Content 2", 0)
+    
+    # 링크 추가
+    temp_db.add_link(doc1_id, doc2_id)
+    assert len(temp_db.get_backlinks(doc2_id)) == 1
+
+    # 링크 삭제
+    temp_db.clear_document_links(doc1_id)
+    assert len(temp_db.get_backlinks(doc2_id)) == 0
+
+def test_document_upsert_on_conflict(temp_db):
+    # 최초 삽입
+    doc_id = temp_db.upsert_document("Conflict_Test", "wiki/test.md", "Initial Summary", 100)
+    assert doc_id is not None
+
+    # 업데이트 (동일 title)
+    updated_id = temp_db.upsert_document("Conflict_Test", "wiki/test_updated.md", "Updated Summary", 200)
+    assert updated_id == doc_id  # id가 동일해야 함
+
+    # 데이터 확인
+    cursor = temp_db.conn.cursor()
+    cursor.execute("SELECT filepath, content, mtime FROM documents WHERE id = ?", (doc_id,))
+    row = cursor.fetchone()
+    assert row["filepath"] == "wiki/test_updated.md"
+    assert row["content"] == "Updated Summary"
+    assert row["mtime"] == 200
+
+def test_foreign_key_on_delete_cascade(temp_db):
+    doc1_id = temp_db.upsert_document("Parent_Doc", "wiki/Parent.md", "Parent", 0)
+    doc2_id = temp_db.upsert_document("Child_Doc", "wiki/Child.md", "Child", 0)
+
+    # 링크 추가
+    temp_db.add_link(doc1_id, doc2_id)
+    
+    # 링크가 잘 기록되어 있는지 확인
+    cursor = temp_db.conn.cursor()
+    cursor.execute("SELECT count(*) FROM links WHERE source_id = ? AND target_id = ?", (doc1_id, doc2_id))
+    assert cursor.fetchone()[0] == 1
+
+    # 부모 문서 삭제 (원문 삭제)
+    cursor.execute("DELETE FROM documents WHERE id = ?", (doc1_id,))
+    temp_db.conn.commit()
+
+    # links 테이블에서 해당 링크가 연쇄 삭제(Cascade) 되었는지 확인
+    cursor.execute("SELECT count(*) FROM links WHERE source_id = ? AND target_id = ?", (doc1_id, doc2_id))
+    assert cursor.fetchone()[0] == 0
+
+def test_parent_directory_creation_on_init(tmp_path):
+    db_dir = tmp_path / "nested" / "deep" / "path"
+    db_path = db_dir / "test_llm_wiki.db"
+    
+    assert not db_dir.exists()
+    
+    with WikiDatabase(str(db_path)) as db:
+        assert db_dir.exists()
+        assert db_path.exists()
+
+def test_context_manager(tmp_path):
+    db_path = tmp_path / "test_context.db"
+    with WikiDatabase(str(db_path)) as db:
+        assert db.conn is not None
+        db.upsert_source("test.txt", "hash")
+        assert db.get_source_hash("test.txt") == "hash"
+    # 블록을 나가면 close() 가 수행되므로 이후 접근 시 sqlite3.ProgrammingError 예외 발생
+    with pytest.raises(sqlite3.ProgrammingError):
+        db.conn.execute("SELECT 1")
