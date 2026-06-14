@@ -39,7 +39,9 @@ class WikiDatabase:
                 title TEXT UNIQUE NOT NULL,
                 filepath TEXT NOT NULL,
                 content TEXT,
-                mtime INTEGER NOT NULL
+                summary TEXT,
+                mtime INTEGER NOT NULL,
+                has_conflict INTEGER NOT NULL DEFAULT 0
             );
         """)
         
@@ -70,18 +72,20 @@ class WikiDatabase:
         row = cursor.fetchone()
         return row["hash"] if row else None
 
-    def upsert_document(self, title, filepath, content, mtime):
+    def upsert_document(self, title, filepath, content, mtime, summary=None, has_conflict=0):
         with self.conn:
             cursor = self.conn.cursor()
             cursor.execute("""
-                INSERT INTO documents (title, filepath, content, mtime)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO documents (title, filepath, content, summary, mtime, has_conflict)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(title) DO UPDATE SET
                     filepath=excluded.filepath,
                     content=excluded.content,
-                    mtime=excluded.mtime
+                    summary=excluded.summary,
+                    mtime=excluded.mtime,
+                    has_conflict=excluded.has_conflict
                 RETURNING id
-            """, (title, filepath, content, mtime))
+            """, (title, filepath, content, summary, mtime, has_conflict))
             row = cursor.fetchone()
             return row["id"] if row else None
 

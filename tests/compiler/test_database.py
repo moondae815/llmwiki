@@ -31,12 +31,24 @@ def test_source_hash_operations(temp_db):
     assert hash_val == "hash456"
 
 def test_document_and_links(temp_db):
-    # 문서 생성 및 문서 간 링크 기록 테스트
-    doc1_id = temp_db.upsert_document("LLM_Agent", "wiki/LLM_Agent.md", "LLM 에이전트 설명", 0)
-    doc2_id = temp_db.upsert_document("RAG", "wiki/RAG.md", "RAG 설명", 0)
+    # 문서 생성 및 문서 간 링크 기록 테스트 (summary 인자 추가)
+    doc1_id = temp_db.upsert_document("LLM_Agent", "wiki/LLM_Agent.md", "LLM 에이전트 설명", 0, "LLM Agent Summary", 0)
+    doc2_id = temp_db.upsert_document("RAG", "wiki/RAG.md", "RAG 설명", 0, "RAG Summary", 1)
     
     assert doc1_id is not None
     assert doc2_id is not None
+
+    # DB에 summary와 has_conflict가 정상 기록되었는지 단독 검증
+    cursor = temp_db.conn.cursor()
+    cursor.execute("SELECT summary, has_conflict FROM documents WHERE id = ?", (doc1_id,))
+    row1 = cursor.fetchone()
+    assert row1["summary"] == "LLM Agent Summary"
+    assert row1["has_conflict"] == 0
+
+    cursor.execute("SELECT summary, has_conflict FROM documents WHERE id = ?", (doc2_id,))
+    row2 = cursor.fetchone()
+    assert row2["summary"] == "RAG Summary"
+    assert row2["has_conflict"] == 1
 
     # 링크 추가
     temp_db.add_link(doc1_id, doc2_id)
