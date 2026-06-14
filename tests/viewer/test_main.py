@@ -89,4 +89,4 @@ def test_get_root(setup_api_env):
     client, _, _ = setup_api_env
     response = client.get("/")
     assert response.status_code == 200
-    assert "LLM Wiki App Placeholder" in response.text
+    assert "LLM Knowledge Wiki" in response.text or "LLM Wiki App Placeholder" in response.text

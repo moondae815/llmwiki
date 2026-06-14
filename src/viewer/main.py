@@ -13,9 +13,9 @@ from markdown.extensions import Extension
 app = FastAPI(title="LLMWiki Viewer API")
 
 # Global dependencies placeholders
-_wiki_dir = None
+_wiki_dir = os.environ.get("WIKI_DIR", None)
 _db = None
-_db_path = None
+_db_path = os.environ.get("DB_PATH", "db/llm_wiki.db")
 
 def set_dependencies(wiki_dir: str, db=None, db_path: str = None):
     global _wiki_dir, _db, _db_path

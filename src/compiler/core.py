@@ -67,12 +67,16 @@ class KnowledgeCompiler:
         # Wrapper to maintain backward compatibility
         return calculate_sha256(filepath)
 
-    def compile_file(self, filepath: str):
+    def compile_file(self, filepath: str) -> bool:
         if not os.path.exists(filepath):
-            return
+            return False
 
-        with open(filepath, "r", encoding="utf-8") as f:
-            content = f.read()
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                content = f.read()
+        except Exception as e:
+            print(f"Error reading file {filepath}: {e}")
+            return False
 
         # 1. Gather existing knowledge (excluding temporary knowledge)
         cursor = self.db.conn.cursor()
@@ -84,7 +88,7 @@ class KnowledgeCompiler:
             result = self.llm_client.generate_compilation(content, existing_knowledge)
         except Exception as e:
             print(f"Error generating compilation for {filepath}: {e}")
-            return
+            return False
         
         action = result.get("action", "NO_ACTION")
         target_document = result.get("target_document")
@@ -135,32 +139,42 @@ class KnowledgeCompiler:
             full_markdown = frontmatter + body_prefix + integrated_content
             
             # Write compiled wiki file
-            os.makedirs(os.path.dirname(target_wiki_path), exist_ok=True)
-            with open(target_wiki_path, "w", encoding="utf-8") as f:
-                f.write(full_markdown)
+            try:
+                os.makedirs(os.path.dirname(target_wiki_path), exist_ok=True)
+                with open(target_wiki_path, "w", encoding="utf-8") as f:
+                    f.write(full_markdown)
+            except Exception as e:
+                print(f"Error writing compiled wiki file for {target_document}: {e}")
+                return False
                 
             # Upsert into DB
-            mtime = int(os.path.getmtime(filepath))
-            has_conflict = 1 if conflict_detected else 0
-            doc_id = self.db.upsert_document(
-                title=target_document,
-                filepath=target_wiki_path,
-                content=integrated_content,
-                mtime=mtime,
-                summary=summary,
-                has_conflict=has_conflict
-            )
-            
-            # Update source file state in DB
-            source_hash = self.calculate_sha256(filepath)
-            self.db.upsert_source(filepath, source_hash)
-            
-            # Process links
-            if doc_id is not None:
-                self.process_extracted_links(doc_id, wiki_links)
+            try:
+                mtime = int(os.path.getmtime(filepath))
+                has_conflict = 1 if conflict_detected else 0
+                doc_id = self.db.upsert_document(
+                    title=target_document,
+                    filepath=target_wiki_path,
+                    content=integrated_content,
+                    mtime=mtime,
+                    summary=summary,
+                    has_conflict=has_conflict
+                )
                 
-            # Update the index file
-            self.update_index_file()
+                # Update source file state in DB
+                source_hash = self.calculate_sha256(filepath)
+                self.db.upsert_source(filepath, source_hash)
+                
+                # Process links
+                if doc_id is not None:
+                    self.process_extracted_links(doc_id, wiki_links)
+                    
+                # Update the index file
+                self.update_index_file()
+            except Exception as e:
+                print(f"Error updating DB or links for {target_document}: {e}")
+                return False
+        
+        return True
 
     def process_extracted_links(self, doc_id: int, wiki_links: list[str]):
         # SQLite transaction을 보장하여 삭제 및 추가 작업의 원자성을 확보합니다.

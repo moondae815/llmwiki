@@ -1,1 +1,895 @@
-<html><body>LLM Wiki App Placeholder</body></html>
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LLM Knowledge Wiki</title>
+    <!-- Google Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+KR:wght@300;400;500;700&display=swap" rel="stylesheet">
+    <!-- D3.js CDN -->
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <style>
+        :root {
+            --bg-primary: hsl(222, 19%, 10%);
+            --bg-secondary: hsl(222, 19%, 15%);
+            --bg-tertiary: hsl(222, 19%, 20%);
+            
+            --text-primary: hsl(210, 38%, 95%);
+            --text-secondary: hsl(210, 16%, 70%);
+            --text-muted: hsl(210, 10%, 50%);
+            
+            --accent: hsl(210, 100%, 66%);
+            --accent-hover: hsl(210, 100%, 75%);
+            --accent-bg: hsl(210, 100%, 15%);
+            
+            --border: hsl(222, 15%, 22%);
+            --border-hover: hsl(222, 15%, 32%);
+            
+            --danger: hsl(0, 84%, 60%);
+            --danger-bg: hsl(0, 84%, 12%);
+            --danger-border: hsl(0, 84%, 25%);
+            
+            --font-sans: 'Outfit', 'Noto Sans KR', system-ui, -apple-system, sans-serif;
+            --font-mono: 'JetBrains Mono', monospace;
+            
+            --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.2);
+            --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.3);
+            --shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.4);
+            
+            --transition-fast: 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+            --transition-normal: 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            background-color: var(--bg-primary);
+            color: var(--text-primary);
+            font-family: var(--font-sans);
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        /* App Container */
+        .app-container {
+            display: grid;
+            grid-template-columns: 300px 1fr 340px;
+            height: 100vh;
+            width: 100vw;
+            overflow: hidden;
+        }
+
+        /* Sidebar Styling (Common) */
+        .sidebar {
+            background-color: var(--bg-secondary);
+            border-right: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .sidebar-header {
+            padding: 20px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+        }
+
+        .sidebar-title {
+            font-size: 1.25rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            color: var(--text-primary);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .sidebar-title span {
+            background: linear-gradient(135deg, var(--accent), #f472b6);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        /* Search Box */
+        .search-container {
+            position: relative;
+        }
+
+        .search-input {
+            width: 100%;
+            padding: 10px 16px;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            background-color: var(--bg-tertiary);
+            color: var(--text-primary);
+            font-size: 0.9rem;
+            outline: none;
+            transition: var(--transition-fast);
+        }
+
+        .search-input:focus {
+            border-color: var(--accent);
+            box-shadow: 0 0 0 2px var(--accent-bg);
+        }
+
+        /* Document List */
+        .doc-list-container {
+            flex: 1;
+            overflow-y: auto;
+            padding: 12px;
+        }
+
+        .doc-list {
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .doc-item {
+            padding: 10px 14px;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: var(--transition-fast);
+            border: 1px solid transparent;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .doc-item:hover {
+            background-color: var(--bg-tertiary);
+            border-color: var(--border);
+        }
+
+        .doc-item.active {
+            background-color: var(--accent-bg);
+            border-color: var(--accent);
+        }
+
+        .doc-item-title {
+            font-weight: 600;
+            font-size: 0.95rem;
+            color: var(--text-primary);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .doc-item.active .doc-item-title {
+            color: var(--accent-hover);
+        }
+
+        .doc-item-summary {
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+        }
+
+        /* Center Content Area */
+        .content-area {
+            display: flex;
+            flex-direction: column;
+            overflow-y: auto;
+            background-color: var(--bg-primary);
+        }
+
+        /* Conflict Warning Banner */
+        .conflict-banner {
+            background-color: var(--danger-bg);
+            border-bottom: 1px solid var(--danger-border);
+            padding: 16px 24px;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            color: var(--danger);
+            animation: slideDown 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .conflict-banner.hidden {
+            display: none;
+        }
+
+        .conflict-icon {
+            font-size: 1.5rem;
+            flex-shrink: 0;
+        }
+
+        .conflict-text h4 {
+            font-weight: 600;
+            font-size: 0.95rem;
+            margin-bottom: 2px;
+        }
+
+        .conflict-text p {
+            font-size: 0.85rem;
+            opacity: 0.85;
+        }
+
+        /* Document Header */
+        .doc-header {
+            padding: 40px 40px 24px 40px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .doc-meta {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 16px;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+        }
+
+        .doc-meta-item {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .doc-meta-item code {
+            font-family: var(--font-mono);
+            background-color: var(--bg-secondary);
+            padding: 2px 6px;
+            border-radius: 4px;
+            border: 1px solid var(--border);
+            color: var(--text-secondary);
+        }
+
+        .doc-title {
+            font-size: 2.25rem;
+            font-weight: 700;
+            letter-spacing: -0.03em;
+            color: var(--text-primary);
+        }
+
+        /* Document Body / Markdown Rendering */
+        .doc-body {
+            flex: 1;
+            padding: 40px;
+            font-size: 1.05rem;
+            line-height: 1.7;
+            color: var(--text-primary);
+            max-width: 800px;
+            width: 100%;
+            margin: 0 auto;
+        }
+
+        .doc-body h1, .doc-body h2, .doc-body h3, .doc-body h4 {
+            color: var(--text-primary);
+            font-weight: 600;
+            margin-top: 1.8em;
+            margin-bottom: 0.6em;
+            letter-spacing: -0.02em;
+        }
+
+        .doc-body h1 { font-size: 1.75rem; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+        .doc-body h2 { font-size: 1.45rem; }
+        .doc-body h3 { font-size: 1.2rem; }
+
+        .doc-body p {
+            margin-bottom: 1.2em;
+            color: hsl(210, 16%, 85%);
+        }
+
+        .doc-body a {
+            color: var(--accent);
+            text-decoration: none;
+            border-bottom: 1px dashed var(--accent);
+            transition: var(--transition-fast);
+        }
+
+        .doc-body a:hover {
+            color: var(--accent-hover);
+            border-bottom-style: solid;
+        }
+
+        .doc-body code {
+            font-family: var(--font-mono);
+            font-size: 0.9rem;
+            background-color: var(--bg-secondary);
+            padding: 3px 6px;
+            border-radius: 4px;
+            border: 1px solid var(--border);
+            color: hsl(324, 70%, 70%);
+        }
+
+        .doc-body pre {
+            background-color: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 16px;
+            overflow-x: auto;
+            margin-bottom: 1.5em;
+        }
+
+        .doc-body pre code {
+            background-color: transparent;
+            border: none;
+            padding: 0;
+            color: var(--text-primary);
+            font-size: 0.9rem;
+        }
+
+        .doc-body ul, .doc-body ol {
+            margin-bottom: 1.2em;
+            padding-left: 24px;
+        }
+
+        .doc-body li {
+            margin-bottom: 0.4em;
+        }
+
+        .doc-body blockquote {
+            border-left: 4px solid var(--accent);
+            background-color: var(--bg-secondary);
+            padding: 12px 20px;
+            margin: 1.5em 0;
+            border-radius: 0 8px 8px 0;
+        }
+
+        /* Right Sidebar Styling */
+        .right-sidebar {
+            background-color: var(--bg-secondary);
+            border-left: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .right-panel {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .right-panel-header {
+            padding: 16px 20px;
+            border-bottom: 1px solid var(--border);
+            font-size: 0.95rem;
+            font-weight: 600;
+            letter-spacing: -0.01em;
+            text-transform: uppercase;
+            color: var(--text-secondary);
+            background-color: hsl(222, 19%, 13%);
+        }
+
+        /* Backlinks List */
+        .backlinks-container {
+            max-height: 250px;
+            overflow-y: auto;
+            border-bottom: 1px solid var(--border);
+            padding: 12px 20px;
+        }
+
+        .backlinks-list {
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .backlink-item {
+            padding: 8px 12px;
+            background-color: var(--bg-tertiary);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-size: 0.88rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: var(--transition-fast);
+            color: var(--text-primary);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .backlink-item:hover {
+            border-color: var(--accent);
+            background-color: var(--accent-bg);
+            color: var(--accent-hover);
+        }
+
+        .no-backlinks {
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            text-align: center;
+            padding: 16px 0;
+        }
+
+        /* Knowledge Graph Container */
+        .graph-container {
+            flex: 1;
+            position: relative;
+            background-color: hsl(222, 19%, 8%);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        #graph-svg {
+            width: 100%;
+            height: 100%;
+        }
+
+        .graph-controls {
+            position: absolute;
+            bottom: 12px;
+            right: 12px;
+            display: flex;
+            gap: 6px;
+        }
+
+        .graph-btn {
+            background-color: var(--bg-secondary);
+            border: 1px solid var(--border);
+            color: var(--text-secondary);
+            width: 32px;
+            height: 32px;
+            border-radius: 6px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: bold;
+            transition: var(--transition-fast);
+        }
+
+        .graph-btn:hover {
+            color: var(--text-primary);
+            background-color: var(--bg-tertiary);
+            border-color: var(--border-hover);
+        }
+
+        /* Scrollbar Styling */
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: var(--border);
+            border-radius: 4px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: var(--border-hover);
+        }
+
+        @keyframes slideDown {
+            from { transform: translateY(-100%); }
+            to { transform: translateY(0); }
+        }
+    </style>
+</head>
+<body>
+    <div class="app-container">
+        <!-- Left Sidebar: Document List & Search -->
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <h2 class="sidebar-title">
+                    <span>LLM Knowledge Wiki</span>
+                </h2>
+                <div class="search-container">
+                    <input type="text" id="search-input" class="search-input" placeholder="Search title or content..." oninput="handleSearch()">
+                </div>
+            </div>
+            <div class="doc-list-container">
+                <ul id="doc-list" class="doc-list">
+                    <!-- Dynamic Document Items -->
+                </ul>
+            </div>
+        </aside>
+
+        <!-- Middle Content Area: Active Document -->
+        <main class="content-area">
+            <!-- Conflict Warning Banner -->
+            <div id="conflict-banner" class="conflict-banner hidden">
+                <div class="conflict-icon">⚠️</div>
+                <div class="conflict-text">
+                    <h4>지식 충돌 감지</h4>
+                    <p id="conflict-reason-text">이 지식 문서에 잠재적 정보 충돌이 발생했습니다. 데이터 검토가 필요합니다.</p>
+                </div>
+            </div>
+
+            <article class="doc-header">
+                <div class="doc-meta">
+                    <div class="doc-meta-item">
+                        <span>Path:</span>
+                        <code id="doc-filepath">-</code>
+                    </div>
+                    <div class="doc-meta-item">
+                        <span>Updated:</span>
+                        <span id="doc-mtime">-</span>
+                    </div>
+                </div>
+                <h1 id="doc-title" class="doc-title">Select a Document</h1>
+            </article>
+
+            <div class="doc-body" id="doc-content">
+                <p style="color: var(--text-muted); text-align: center; margin-top: 40px;">좌측 목록 또는 그래프에서 지식 문서를 선택해 주세요.</p>
+            </div>
+        </main>
+
+        <!-- Right Sidebar: Backlinks & Knowledge Network -->
+        <aside class="right-sidebar">
+            <div class="right-panel">
+                <div class="right-panel-header">Backlinks</div>
+                <div class="backlinks-container">
+                    <ul id="backlinks-list" class="backlinks-list">
+                        <!-- Dynamic Backlinks -->
+                    </ul>
+                </div>
+                
+                <div class="right-panel-header" style="border-top: 1px solid var(--border);">Knowledge Graph</div>
+                <div class="graph-container" id="graph-container">
+                    <svg id="graph-svg"></svg>
+                    <div class="graph-controls">
+                        <button class="graph-btn" onclick="zoomIn()">+</button>
+                        <button class="graph-btn" onclick="zoomOut()">-</button>
+                        <button class="graph-btn" onclick="resetZoom()">⟲</button>
+                    </div>
+                </div>
+            </div>
+        </aside>
+    </div>
+
+    <script>
+        let currentDocTitle = null;
+        let allDocuments = [];
+        let graphData = null;
+        let simulation = null;
+        let zoomBehavior = null;
+
+        // On document load
+        window.addEventListener('DOMContentLoaded', async () => {
+            await fetchDocuments();
+            await fetchGraph();
+            
+            // Auto load first document if exists
+            if (allDocuments.length > 0) {
+                // Find INDEX document if available, otherwise first
+                const indexDoc = allDocuments.find(d => d.title.toUpperCase() === 'INDEX');
+                const startDoc = indexDoc ? indexDoc.title : allDocuments[0].title;
+                await loadDocument(startDoc);
+            }
+        });
+
+        // Load all documents
+        async function fetchDocuments() {
+            try {
+                const response = await fetch('/api/documents');
+                if (response.ok) {
+                    allDocuments = await response.json();
+                    renderDocumentList(allDocuments);
+                }
+            } catch (err) {
+                console.error("Error fetching documents:", err);
+            }
+        }
+
+        // Render documents in Left Sidebar
+        function renderDocumentList(docs) {
+            const list = document.getElementById('doc-list');
+            list.innerHTML = '';
+            
+            if (docs.length === 0) {
+                list.innerHTML = `<li style="padding: 20px; text-align: center; color: var(--text-muted); font-size: 0.9rem;">No documents found</li>`;
+                return;
+            }
+
+            docs.forEach(doc => {
+                const li = document.createElement('li');
+                li.className = `doc-item ${doc.title === currentDocTitle ? 'active' : ''}`;
+                li.id = `doc-item-${doc.id}`;
+                li.onclick = () => loadDocument(doc.title);
+                
+                const titleSpan = document.createElement('span');
+                titleSpan.className = 'doc-item-title';
+                titleSpan.textContent = doc.title;
+                if (doc.has_conflict) {
+                    titleSpan.textContent += ' ⚠️';
+                }
+
+                const summaryP = document.createElement('p');
+                summaryP.className = 'doc-item-summary';
+                summaryP.textContent = doc.summary || '요약 정보 없음';
+                
+                li.appendChild(titleSpan);
+                li.appendChild(summaryP);
+                list.appendChild(li);
+            });
+        }
+
+        // Search inputs handler
+        let searchTimeout = null;
+        function handleSearch() {
+            clearTimeout(searchTimeout);
+            const query = document.getElementById('search-input').value.trim();
+            if (!query) {
+                renderDocumentList(allDocuments);
+                return;
+            }
+            searchTimeout = setTimeout(async () => {
+                try {
+                    const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+                    if (response.ok) {
+                        const results = await response.json();
+                        renderDocumentList(results);
+                    }
+                } catch (err) {
+                    console.error("Error searching documents:", err);
+                }
+            }, 250);
+        }
+
+        // Load details of a specific document
+        async function loadDocument(title) {
+            currentDocTitle = title;
+            
+            // Highlight active sidebar item
+            const items = document.querySelectorAll('.doc-item');
+            items.forEach(item => {
+                const itemTitle = item.querySelector('.doc-item-title').textContent.replace(' ⚠️', '').trim();
+                if (itemTitle === title) {
+                    item.classList.add('active');
+                } else {
+                    item.classList.remove('active');
+                }
+            });
+
+            try {
+                const response = await fetch(`/api/documents/${encodeURIComponent(title)}`);
+                if (!response.ok) {
+                    throw new Error("Document not found");
+                }
+                
+                const doc = await response.json();
+                
+                // Update UI content
+                document.getElementById('doc-title').textContent = doc.title;
+                document.getElementById('doc-filepath').textContent = doc.filepath;
+                
+                // Parse date
+                if (doc.mtime) {
+                    const date = new Date(doc.mtime * 1000);
+                    document.getElementById('doc-mtime').textContent = date.toLocaleString('ko-KR');
+                } else {
+                    document.getElementById('doc-mtime').textContent = '-';
+                }
+                
+                // Show conflict banner
+                const banner = document.getElementById('conflict-banner');
+                if (doc.has_conflict) {
+                    banner.classList.remove('hidden');
+                } else {
+                    banner.classList.add('hidden');
+                }
+
+                document.getElementById('doc-content').innerHTML = doc.html_content;
+                
+                // Render backlinks
+                renderBacklinks(doc.backlinks);
+                
+                // Update graph highlight
+                updateGraphHighlight();
+                
+            } catch (err) {
+                console.error("Error loading document:", err);
+                document.getElementById('doc-title').textContent = "오류 발생";
+                document.getElementById('doc-content').innerHTML = `<p style="color: var(--danger); text-align: center;">문서 <strong>${title}</strong>를 로드하는 중 오류가 발생했거나 해당 문서가 없습니다.</p>`;
+                document.getElementById('conflict-banner').classList.add('hidden');
+            }
+        }
+
+        // Render Backlinks
+        function renderBacklinks(backlinks) {
+            const list = document.getElementById('backlinks-list');
+            list.innerHTML = '';
+            
+            if (!backlinks || backlinks.length === 0) {
+                list.innerHTML = `<li class="no-backlinks">연결된 백링크가 없습니다.</li>`;
+                return;
+            }
+
+            backlinks.forEach(bl => {
+                const li = document.createElement('li');
+                li.className = 'backlink-item';
+                li.textContent = bl.title;
+                li.onclick = () => loadDocument(bl.title);
+                list.appendChild(li);
+            });
+        }
+
+        // Fetch D3 Graph Data
+        async function fetchGraph() {
+            try {
+                const response = await fetch('/api/graph');
+                if (response.ok) {
+                    graphData = await response.json();
+                    renderGraph();
+                }
+            } catch (err) {
+                console.error("Error fetching graph data:", err);
+            }
+        }
+
+        // D3 Graph Render
+        function renderGraph() {
+            if (!graphData || !graphData.nodes) return;
+            
+            const container = document.getElementById('graph-container');
+            const width = container.clientWidth;
+            const height = container.clientHeight || 300;
+            
+            const svg = d3.select('#graph-svg');
+            svg.selectAll('*').remove(); // Clear previous rendering
+            
+            const g = svg.append('g');
+            
+            // Setup Zoom
+            zoomBehavior = d3.zoom()
+                .scaleExtent([0.1, 4])
+                .on('zoom', (event) => {
+                    g.attr('transform', event.transform);
+                });
+            svg.call(zoomBehavior);
+
+            // Simulation
+            simulation = d3.forceSimulation(graphData.nodes)
+                .force('link', d3.forceLink(graphData.links).id(d => d.id).distance(80))
+                .force('charge', d3.forceManyBody().strength(-150))
+                .force('center', d3.forceCenter(width / 2, height / 2))
+                .force('collision', d3.forceCollide().radius(30));
+
+            // Render links
+            const link = g.append('g')
+                .attr('class', 'links')
+                .selectAll('line')
+                .data(graphData.links)
+                .enter().append('line')
+                .attr('stroke', 'var(--border)')
+                .attr('stroke-width', 1.5)
+                .attr('stroke-opacity', 0.6);
+
+            // Render node groups
+            const node = g.append('g')
+                .attr('class', 'nodes')
+                .selectAll('g')
+                .data(graphData.nodes)
+                .enter().append('g')
+                .call(d3.drag()
+                    .on('start', dragstarted)
+                    .on('drag', dragged)
+                    .on('end', dragended))
+                .on('click', (event, d) => {
+                    loadDocument(d.title);
+                });
+
+            // Circle
+            node.append('circle')
+                .attr('class', 'node-circle')
+                .attr('r', d => d.title === currentDocTitle ? 11 : 7)
+                .attr('fill', d => {
+                    if (d.title === currentDocTitle) return 'var(--accent)';
+                    return d.has_conflict ? 'var(--danger)' : 'hsl(222, 10%, 45%)';
+                })
+                .attr('stroke', d => d.title === currentDocTitle ? '#fff' : 'var(--border)')
+                .attr('stroke-width', d => d.title === currentDocTitle ? 2.5 : 1.5)
+                .style('cursor', 'pointer')
+                .style('transition', 'r 0.2s, fill 0.2s, stroke-width 0.2s');
+
+            // Text Label
+            node.append('text')
+                .text(d => d.title)
+                .attr('x', 14)
+                .attr('y', 4)
+                .attr('class', 'node-label')
+                .style('fill', 'var(--text-primary)')
+                .style('font-size', '11px')
+                .style('font-family', 'var(--font-sans)')
+                .style('font-weight', '500')
+                .style('pointer-events', 'none')
+                .style('text-shadow', '0 1px 3px rgba(0,0,0,0.8)');
+
+            // Tick updates
+            simulation.on('tick', () => {
+                link
+                    .attr('x1', d => d.source.x)
+                    .attr('y1', d => d.source.y)
+                    .attr('x2', d => d.target.x)
+                    .attr('y2', d => d.target.y);
+
+                node
+                    .attr('transform', d => `translate(${d.x}, ${d.y})`);
+            });
+
+            // Drag behaviors
+            function dragstarted(event, d) {
+                if (!event.active) simulation.alphaTarget(0.3).restart();
+                d.fx = d.x;
+                d.fy = d.y;
+            }
+
+            function dragged(event, d) {
+                d.fx = event.x;
+                d.fy = event.y;
+            }
+
+            function dragended(event, d) {
+                if (!event.active) simulation.alphaTarget(0);
+                d.fx = null;
+                d.fy = null;
+            }
+        }
+
+        // Update active highlights in graph
+        function updateGraphHighlight() {
+            if (!graphData) return;
+            
+            d3.selectAll('.node-circle')
+                .transition().duration(200)
+                .attr('r', d => d.title === currentDocTitle ? 11 : 7)
+                .attr('fill', d => {
+                    if (d.title === currentDocTitle) return 'var(--accent)';
+                    return d.has_conflict ? 'var(--danger)' : 'hsl(222, 10%, 45%)';
+                })
+                .attr('stroke', d => d.title === currentDocTitle ? '#fff' : 'var(--border)')
+                .attr('stroke-width', d => d.title === currentDocTitle ? 2.5 : 1.5);
+        }
+
+        // Zoom controls
+        function zoomIn() {
+            d3.select('#graph-svg').transition().duration(200).call(zoomBehavior.scaleBy, 1.3);
+        }
+
+        // Zoom controls
+        function zoomOut() {
+            d3.select('#graph-svg').transition().duration(200).call(zoomBehavior.scaleBy, 0.7);
+        }
+
+        function resetZoom() {
+            const container = document.getElementById('graph-container');
+            const width = container.clientWidth;
+            const height = container.clientHeight || 300;
+            
+            d3.select('#graph-svg').transition().duration(200)
+                .call(zoomBehavior.transform, d3.zoomIdentity.translate(0, 0).scale(1));
+        }
+
+        // Resize handler
+        window.addEventListener('resize', () => {
+            if (simulation) {
+                const container = document.getElementById('graph-container');
+                const width = container.clientWidth;
+                const height = container.clientHeight || 300;
+                
+                simulation.force('center', d3.forceCenter(width / 2, height / 2));
+                simulation.alpha(0.3).restart();
+            }
+        });
+    </script>
+</body>
+</html>
