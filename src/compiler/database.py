@@ -8,7 +8,7 @@ class WikiDatabase:
         db_dir = os.path.dirname(db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
-        self.conn = sqlite3.connect(db_path)
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
         # Allow row access like dicts
         self.conn.row_factory = sqlite3.Row
         self._init_db()

@@ -1,3 +1,8 @@
 pytest
 openai
 pyyaml
+fastapi
+uvicorn
+markdown
+jinja2
+httpx
