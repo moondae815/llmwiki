@@ -7,7 +7,7 @@
 ## 1. 프로젝트 개요 및 기술 스택
 `llmwiki`는 AI 연구원 안드레이 카파시(Andrej Karpathy)가 제안한 LLM Wiki 설계 패턴을 파이썬 환경에서 구현한 지식 관리 및 시각화 시스템입니다.
 - **Language**: Python 3.11+
-- **Backend**: FastAPI, Uvicorn, SQLite3 (check_same_thread=False 방지 및 Depends 기반 생명주기 관리)
+- **Backend**: FastAPI, Uvicorn, SQLite3 (`check_same_thread=False` 연결을 `Depends`로 요청마다 열고 닫는 생명주기 관리)
 - **Frontend**: HTML5, Vanilla CSS (HSL 테마 변수 기반 Dark Mode), Vanilla JS, D3.js (v7)
 - **LLM Client**: OpenAI SDK (OpenAI API, Gemini API, 로컬 Ollama API 호환 지원)
 - **Testing**: Pytest (통합/단위 테스트 완비)
@@ -45,7 +45,9 @@
 
 ## 4. 아키텍처 정합성 및 안전 장치 (Architectural Integrity)
 - **증분 컴파일 무결성**: `raw_sources/` 내 파일들의 SHA-256 해시를 이용한 증분 감지 로직(`IncrementalScanner`)의 무결성을 깨뜨려서는 안 되며, 변경되거나 추가된 파일만 LLM으로 전달되어야 합니다.
+  - 스캔(`IncrementalScanner.scan()`)은 DB를 변경하지 않으며, 삭제된 원본의 처리는 컴파일 단계가 한다.
 - **SQLite-마크다운 일관성**: 원본 텍스트 파일이 삭제될 경우, 이에 해당되는 SQLite DB 내의 메타데이터와 백링크 정보가 자동으로 제거되는 Cleanup 규칙이 보장되어야 합니다.
+  - 원본이 수정·삭제되면 `contributions` 테이블에 저장된 기여분을 근거로 해당 원본의 내용을 문서에서 철회한다. 다른 원본이 기여하지 않은 문서만 삭제하고, 직접 수정된 문서는 삭제하지 않고 철회 병합한다.
 - **다중 LLM 추상화**: OpenAI, Gemini, Ollama 등의 제공자가 유연하게 전환될 수 있도록 `llm_client.py` 등의 인터페이스를 오염시키지 않고 일반적인 통신 래퍼 형식을 유지해야 합니다.
 - **테스트 코드 작성 의무화**: 컴파일러나 뷰어 모듈에 새로운 기능을 추가하거나 버그를 수정할 때, 반드시 `tests/` 폴더 아래 관련 단위/통합 테스트를 추가하고 `pytest`를 수행하여 성공하는지 확인해야 합니다.
 
