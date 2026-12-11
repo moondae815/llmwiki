@@ -1,7 +1,14 @@
 """위키 파일 읽기·쓰기(프론트매터, 원자적 교체) 테스트."""
 import os
 
-from src.compiler.wiki_files import build_frontmatter, read_wiki_file, write_wiki_file
+import pytest
+
+from src.compiler.wiki_files import (
+    WikiFileError,
+    build_frontmatter,
+    read_wiki_file,
+    write_wiki_file,
+)
 
 
 def test_roundtrip_with_hostile_summary(tmp_path):
@@ -42,3 +49,28 @@ def test_read_broken_frontmatter_falls_back(tmp_path):
 def test_write_leaves_no_temp_files(tmp_path):
     write_wiki_file(str(tmp_path / "w" / "D.md"), {"title": "D"}, "# D")
     assert os.listdir(tmp_path / "w") == ["D.md"]
+
+
+def test_read_non_utf8_raises_wiki_file_error(tmp_path):
+    p = tmp_path / "Han.md"
+    p.write_bytes("한글".encode("cp949"))
+    with pytest.raises(WikiFileError, match="Han.md"):
+        read_wiki_file(str(p))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 권한 비트 전용")
+def test_write_preserves_existing_mode(tmp_path):
+    p = tmp_path / "E.md"
+    p.write_text("old", encoding="utf-8")
+    os.chmod(p, 0o640)
+    write_wiki_file(str(p), {"title": "E"}, "# E")
+    assert os.stat(p).st_mode & 0o777 == 0o640
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 권한 비트 전용")
+def test_write_new_file_uses_umask_mode(tmp_path):
+    ref = tmp_path / "ref.txt"
+    with open(ref, "w") as f:
+        f.write("x")
+    write_wiki_file(str(tmp_path / "F.md"), {"title": "F"}, "# F")
+    assert os.stat(tmp_path / "F.md").st_mode & 0o777 == os.stat(ref).st_mode & 0o777

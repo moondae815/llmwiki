@@ -1,12 +1,17 @@
 """위키 마크다운 파일의 안전한 프론트매터 읽기·쓰기와 원자적 교체."""
 import os
-import tempfile
+import shutil
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
 import yaml
 
 _COMPILER_KEYS = frozenset({"title", "summary", "sources", "conflict", "conflict_reason"})
+
+
+class WikiFileError(Exception):
+    """위키 파일을 읽을 수 없을 때(예: UTF-8이 아님) 발생하는 예외."""
 
 
 @dataclass
@@ -34,12 +39,17 @@ def read_wiki_file(path: str) -> WikiFile | None:
 
     Returns:
         WikiFile, 파일이 없으면 None.
+
+    Raises:
+        WikiFileError: 파일이 UTF-8로 디코딩되지 않을 때(원본 보존을 위해 대체 문자로 읽지 않음).
     """
     try:
         with open(path, "r", encoding="utf-8-sig", newline=None) as f:
             text = f.read()
     except FileNotFoundError:
         return None
+    except UnicodeDecodeError as exc:
+        raise WikiFileError(f"위키 파일이 UTF-8 형식이 아닙니다: {path}") from exc
     lines = text.split("\n")
     if lines and lines[0] == "---":
         for i in range(1, len(lines)):
@@ -106,10 +116,12 @@ def write_wiki_file(path: str, frontmatter: dict[str, Any], body: str) -> None:
         + body
         + "\n"
     )
-    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    tmp = os.path.join(directory, f".{os.path.basename(path)}.{uuid.uuid4().hex}.tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        with open(tmp, "x", encoding="utf-8", newline="\n") as f:
             f.write(content)
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
