@@ -30,8 +30,9 @@ def test_run_compiles_then_writes_index_once(ws):
 
 def test_run_processes_deletions_before_changes(ws):
     ws.write("a.txt", "A")
-    assert run(ws.raw_dir, ws.wiki_dir, ws.db, FakeLLM([plan(("A", "a")), merged("# A\n\na")]),
-               CompilerSettings()) == 0
+    ws.write("c.txt", "C")  # 남아 있는 원본이 있어야 전체 삭제 방지 장치가 작동하지 않는다
+    llm0 = FakeLLM([plan(("A", "a")), merged("# A\n\na"), plan(("C", "c")), merged("# C\n\nc")])
+    assert run(ws.raw_dir, ws.wiki_dir, ws.db, llm0, CompilerSettings()) == 0
     assert os.path.exists(os.path.join(ws.wiki_dir, "A.md"))
     os.remove(os.path.join(ws.raw_dir, "a.txt"))
     ws.write("b.txt", "B")
@@ -72,3 +73,34 @@ def test_partial_deletion_is_allowed(ws):
     assert run(ws.raw_dir, ws.wiki_dir, ws.db, FakeLLM([]), CompilerSettings()) == 0
     assert ws.db.list_source_paths() == ["b.txt"]
     assert not os.path.exists(os.path.join(ws.wiki_dir, "A.md"))
+
+
+def _foreign_dir(tmp_path) -> str:
+    other = tmp_path / "other_dir"
+    other.mkdir()
+    (other / "other.txt").write_text("X", encoding="utf-8")
+    return str(other)
+
+
+def test_run_refuses_delete_all_even_with_new_files(ws, tmp_path, capsys):
+    _compile_ab(ws)
+    paths = [os.path.join(ws.wiki_dir, f"{t}.md") for t in ("A", "B")]
+    before = [open(p, "rb").read() for p in paths]
+    llm = FakeLLM([])
+    capsys.readouterr()
+    assert run(_foreign_dir(tmp_path), ws.wiki_dir, ws.db, llm, CompilerSettings()) == 2
+    err = capsys.readouterr().err
+    assert "--allow-delete-all" in err and "1개" in err
+    assert ws.db.list_source_paths() == ["a.txt", "b.txt"]
+    assert [open(p, "rb").read() for p in paths] == before
+    assert llm.calls == []
+
+
+def test_run_allow_delete_all_replaces_with_new_files(ws, tmp_path):
+    _compile_ab(ws)
+    llm = FakeLLM([plan(("X", "x")), merged("# X\n\nx")])
+    assert run(_foreign_dir(tmp_path), ws.wiki_dir, ws.db, llm, CompilerSettings(), allow_delete_all=True) == 0
+    assert ws.db.list_source_paths() == ["other.txt"]
+    assert not os.path.exists(os.path.join(ws.wiki_dir, "A.md"))
+    assert not os.path.exists(os.path.join(ws.wiki_dir, "B.md"))
+    assert os.path.exists(os.path.join(ws.wiki_dir, "X.md"))

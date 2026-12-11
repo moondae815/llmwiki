@@ -32,10 +32,10 @@ def run(
         db: 이미 열린 위키 데이터베이스(닫지 않는다).
         llm_client: JSON 응답을 돌려주는 LLM 클라이언트.
         settings: 컴파일러 설정.
-        allow_delete_all: True면 DB의 모든 원본이 사라진 경우에도 삭제를 진행한다.
+        allow_delete_all: True면 DB의 모든 원본이 사라진 경우(새 파일이 있어도)에도 진행한다.
 
     Returns:
-        종료 코드. 성공 0, 실패한 원본이 있으면 1, 전체 삭제 방지 장치가 작동하면 2.
+        종료 코드. 성공 0, 실패한 원본이 있으면 1, 등록된 원본이 전부 사라져 전체 삭제 방지 장치가 작동하면 2.
     """
     scan = IncrementalScanner(raw_dir, db).scan()
     if not scan.changed and not scan.deleted:
@@ -43,11 +43,13 @@ def run(
         return 0
 
     known = db.list_source_paths()
-    if not allow_delete_all and not scan.changed and known and set(scan.deleted) == set(known):
+    if not allow_delete_all and known and set(known) <= set(scan.deleted):
+        # 등록된 원본이 전부 사라졌다면 새 파일이 있어도 잘못된 폴더일 가능성이 크다.
+        new_note = f" (이 폴더에서 새 파일 {len(scan.changed)}개가 발견되었습니다)" if scan.changed else ""
         print(
-            f"오류: 원본 폴더 '{raw_dir}'에서 등록된 원본 {len(known)}개가 모두 사라졌습니다. "
-            "경로가 잘못되었을 수 있어 아무것도 삭제하지 않았습니다. "
-            "정말 모두 삭제하려면 --allow-delete-all 옵션을 사용하세요.",
+            f"오류: 원본 폴더 '{raw_dir}'에서 등록된 원본 {len(known)}개가 모두 사라졌습니다{new_note}. "
+            "경로가 잘못되었을 수 있어 아무것도 변경하지 않았습니다. "
+            "정말 모두 교체/삭제하려면 --allow-delete-all 옵션을 사용하세요.",
             file=sys.stderr,
         )
         return 2
