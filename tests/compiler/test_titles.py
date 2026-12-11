@@ -50,3 +50,16 @@ def test_rewrite_links():
 
 def test_rewrite_links_leaves_matching_links_untouched():
     assert rewrite_links("[[RAG]] [[RAG|표시]]", ["RAG"]) == ("[[RAG]] [[RAG|표시]]", ["RAG"])
+
+
+@pytest.mark.parametrize("raw", ["CON.txt", "nul.tar.gz", "Com1.md", "LPT9.x"])
+def test_normalize_title_rejects_device_names_with_suffix(raw):
+    with pytest.raises(InvalidTitleError):
+        normalize_title(raw)
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Node.js", "Node.js"), ("console", "console"), ("INDEX.notes", "INDEX.notes"),
+])
+def test_normalize_title_accepts_lookalikes(raw, expected):
+    assert normalize_title(raw) == expected

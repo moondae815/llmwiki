@@ -9,7 +9,7 @@ _FORBIDDEN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _WHITESPACE = re.compile(r"\s+")
 _LINK_PATTERN = re.compile(r"\[\[([^\]]+)\]\]")
 _RESERVED_NAMES = frozenset(
-    {"INDEX", "CON", "PRN", "AUX", "NUL"}
+    {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
 )
@@ -36,7 +36,8 @@ def normalize_title(raw: str) -> str:
     title = _FORBIDDEN_CHARS.sub("", title)
     title = title.strip("._")
     title = title[:MAX_TITLE_LENGTH]
-    if not title or title.upper() in _RESERVED_NAMES:
+    device = title.split(".", 1)[0].rstrip(" ").upper()
+    if not title or title.upper() == "INDEX" or device in _RESERVED_NAMES:
         raise InvalidTitleError(f"사용할 수 없는 제목입니다: {raw!r}")
     return title
 
