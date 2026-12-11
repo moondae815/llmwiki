@@ -1,14 +1,16 @@
 import os
 import re
-import yaml
 import sqlite3
 import xml.etree.ElementTree as ET
+from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request, Depends
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 import markdown
 from markdown.inlinepatterns import InlineProcessor
 from markdown.extensions import Extension
+
+from src.compiler.wiki_files import WikiFile, WikiFileError, read_wiki_file
 
 app = FastAPI(title="LLMWiki Viewer API")
 
@@ -82,29 +84,28 @@ def parse_conflict(val) -> int:
     except ValueError:
         return 0
 
-def render_markdown_fallback(filepath: str, db_content: str) -> tuple[dict, str]:
-    frontmatter = {}
-    html = ""
-    if filepath and os.path.exists(filepath):
+def render_markdown_fallback(filepath: str, db_content: str) -> tuple[dict[str, Any], str]:
+    """위키 파일을 읽어 (프론트매터, 본문 HTML)을 반환한다.
+
+    파일은 컴파일러와 같은 `read_wiki_file`로 해석한다(BOM, CRLF, 요약 속 `---` 처리).
+    파일이 없거나 읽을 수 없으면(UTF-8이 아님 등) DB 본문을 렌더링하고 프론트매터는 빈 dict다.
+
+    Args:
+        filepath: 위키 파일 경로.
+        db_content: 파일을 쓸 수 없을 때 렌더링할 DB 본문.
+
+    Returns:
+        (프론트매터 dict, 본문 HTML).
+    """
+    wiki_file: WikiFile | None = None
+    if filepath:
         try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                content = f.read()
-            markdown_content = content
-            if content.startswith("---"):
-                parts = content.split("---", 2)
-                if len(parts) >= 3:
-                    try:
-                        frontmatter = yaml.safe_load(parts[1]) or {}
-                    except Exception:
-                        frontmatter = {}
-                    markdown_content = parts[2]
-            html = markdown.markdown(markdown_content, extensions=[WikiLinkExtension()])
-        except Exception:
-            html = markdown.markdown(db_content or "", extensions=[WikiLinkExtension()])
-    else:
-        html = markdown.markdown(db_content or "", extensions=[WikiLinkExtension()])
-        
-    return frontmatter, html
+            wiki_file = read_wiki_file(filepath)
+        except (WikiFileError, OSError):
+            wiki_file = None
+    if wiki_file is None:
+        return {}, markdown.markdown(db_content or "", extensions=[WikiLinkExtension()])
+    return wiki_file.frontmatter, markdown.markdown(wiki_file.body, extensions=[WikiLinkExtension()])
 
 @app.get("/api/documents")
 async def get_documents(request: Request, db=Depends(get_db)) -> list[dict]:

@@ -1,44 +1,38 @@
 import os
-import shutil
 from fastapi.testclient import TestClient
 import pytest
 from src.compiler.database import WikiDatabase
 from src.viewer.main import app, set_dependencies
 
 @pytest.fixture
-def setup_api_env():
-    wiki_dir = "tests/test_viewer_wiki"
-    db_path = "tests/test_viewer.db"
+def setup_api_env(tmp_path):
+    """tmp_path 안에 위키 폴더와 DB를 만들고 뷰어에 연결한다(저장소 안에 파일을 만들지 않음)."""
+    wiki_dir = str(tmp_path / "wiki")
+    db_path = str(tmp_path / "viewer.db")
     os.makedirs(wiki_dir, exist_ok=True)
-    
+
     db = WikiDatabase(db_path)
-    
+
     # 테스트 데이터 준비
-    doc1_id = db.upsert_document("Python", f"{wiki_dir}/Python.md", "파이썬 언어", 0)
-    doc2_id = db.upsert_document("FastAPI", f"{wiki_dir}/FastAPI.md", "FastAPI 웹 프레임워크", 1)
+    doc1_id = db.upsert_document("Python", "Python.md", "파이썬 언어", 0)
+    doc2_id = db.upsert_document("FastAPI", "FastAPI.md", "FastAPI 웹 프레임워크", 1)
     db.add_link(doc2_id, doc1_id) # FastAPI -> Python 링크 설정
-    
+
     # FastAPI 파일 및 DB 의존성 바인딩
     set_dependencies(wiki_dir, db)
-    
+
     # 실제 마크다운 파일 작성
-    with open(f"{wiki_dir}/FastAPI.md", "w", encoding="utf-8") as f:
+    with open(os.path.join(wiki_dir, "FastAPI.md"), "w", encoding="utf-8") as f:
         f.write("---\ntitle: FastAPI\nconflict: 1\n---\n# FastAPI\nFastAPI is a modern web framework that integrates with [[Python]].")
 
-    with open(f"{wiki_dir}/Python.md", "w", encoding="utf-8") as f:
+    with open(os.path.join(wiki_dir, "Python.md"), "w", encoding="utf-8") as f:
         f.write("---\ntitle: Python\nconflict: 0\n---\n# Python\nPython is a programming language.")
 
     client = TestClient(app)
-    
+
     yield client, wiki_dir, db
-    
+
     db.close()
-    for path in [db_path, wiki_dir]:
-        if os.path.exists(path):
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-            else:
-                os.remove(path)
 
 def test_get_documents_list(setup_api_env):
     client, _, _ = setup_api_env
@@ -96,13 +90,13 @@ def test_document_returns_conflict_reason_from_frontmatter_then_db(setup_api_env
     """충돌 사유는 파일 프론트매터가 우선이고, 없으면 DB 값, 충돌이 없으면 None이어야 한다."""
     client, wiki_dir, db = setup_api_env
     # DB에만 사유가 있는 경우: 파일을 제거해 DB 값으로 폴백
-    db.upsert_document("FastAPI", f"{wiki_dir}/FastAPI.md", "FastAPI 웹 프레임워크", 1,
+    db.upsert_document("FastAPI", "FastAPI.md", "FastAPI 웹 프레임워크", 1,
                        has_conflict=1, conflict_reason="DB사유")
-    os.remove(f"{wiki_dir}/FastAPI.md")
+    os.remove(os.path.join(wiki_dir, "FastAPI.md"))
     assert client.get("/api/documents/FastAPI").json()["conflict_reason"] == "DB사유"
 
     # 파일 프론트매터가 있으면 파일 값이 우선
-    with open(f"{wiki_dir}/FastAPI.md", "w", encoding="utf-8") as f:
+    with open(os.path.join(wiki_dir, "FastAPI.md"), "w", encoding="utf-8") as f:
         f.write("---\ntitle: FastAPI\nconflict: true\nconflict_reason: 파일사유\n---\n# FastAPI\n본문")
     assert client.get("/api/documents/FastAPI").json()["conflict_reason"] == "파일사유"
 

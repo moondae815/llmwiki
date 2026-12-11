@@ -1,4 +1,5 @@
 import os
+import re
 from fastapi.testclient import TestClient
 import pytest
 from src.viewer.main import app
@@ -18,3 +19,10 @@ def test_d3_served_locally_and_no_cdn_reference():
     assert r.status_code == 200 and "d3js.org v7" in r.text[:200]
     html = client.get("/").text
     assert "/static/vendor/d3.v7.min.js" in html and "https://d3js.org" not in html
+
+
+def test_viewer_references_no_external_urls():
+    """폐쇄망을 위해 화면이 외부 URL(폰트 포함)을 일절 참조하지 않아야 한다."""
+    html = TestClient(app).get("/").text
+    assert re.search(r"""(?:src|href)\s*=\s*["']?\s*https?://""", html, re.IGNORECASE) is None
+    assert re.search(r"""@import\s+url\(\s*["']?\s*http""", html, re.IGNORECASE) is None
