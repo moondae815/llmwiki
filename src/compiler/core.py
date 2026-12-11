@@ -143,6 +143,14 @@ class _InvalidResponse(ValueError):
     """LLM 응답이 규격은 맞지만 추가 검증을 통과하지 못했을 때 발생한다(재시도 대상)."""
 
 
+class _SharedContentLost(_InvalidResponse):
+    """직접 고치지 않은 공유 문서의 병합 결과에서 다른 기여 원본의 내용이 빠졌을 때 발생한다.
+
+    재시도 대상이며, 끝내 실패하면 원본을 실패시키는 대신 문서를 지우고
+    기여 원본들을 다시 컴파일한다(명세 5.4절).
+    """
+
+
 class DocOp(Enum):
     """문서별 작업 종류(명세 5.2절)."""
 
@@ -161,6 +169,7 @@ class _DocTask:
         fingerprint: 작업을 결정할 때 읽은 위키 파일의 지문(`file_fingerprint`). 반영 직전에 다시 비교한다.
         other_chars: 이 원본을 뺀 다른 기여 원본들의 저장된 기여분 길이 합.
         keep_file: True면 DB 기록만 지우고 파일은 그대로 둔다(직접 고친 문서의 빈 철회 결과).
+        rebuild: True면 다른 원본의 내용을 지킬 수 없어 문서를 지우고 기여 원본들을 다시 컴파일한다.
     """
 
     title: str
@@ -176,6 +185,7 @@ class _DocTask:
     fingerprint: str = MISSING_FINGERPRINT
     other_chars: int = 0
     keep_file: bool = False
+    rebuild: bool = False
 
 
 @dataclass
@@ -285,6 +295,9 @@ class KnowledgeCompiler:
         """작업 결정 → 병합 → 반영. `source_hash`가 None이면 삭제된 원본으로 처리한다.
 
         병합 순서: 계획 문서(계획 순서) → OLD에만 있는 문서(제목순).
+        직접 고치지 않은 공유 문서에서 다른 원본의 내용을 지킬 수 없으면(빈 철회 결과, 또는
+        재시도 후에도 너무 짧은 결과) 문서를 지우고 다른 기여 원본들을 다시 컴파일되게 한다.
+        개정 중이었다면 이 원본도 해시를 비워 다음 실행에서 다시 컴파일한다(명세 5.4절).
         """
         tasks = [self._decide(source_key, title, content, old.get(title)) for title, content in planned]
         new_titles = {title for title, _ in planned}
@@ -297,7 +310,10 @@ class KnowledgeCompiler:
                 deletions.append(task)
                 continue
             m = self._merge(task)
-            if task.op is DocOp.RETRACT and self._is_empty_body(m.result.body):
+            if m is None:
+                task.rebuild = True
+                deletions.append(task)
+            elif task.op is DocOp.RETRACT and self._is_empty_body(m.result.body):
                 # 다른 기여 원본이 없는 철회는 사용자가 직접 고친 문서뿐이다(명세 5.4절 개정):
                 # 모델의 판단으로 사용자 글을 지우지 않도록 파일은 남기고 DB 기록만 지운다.
                 task.keep_file = not task.others
@@ -305,6 +321,8 @@ class KnowledgeCompiler:
             else:
                 merged.append(m)
         requeue = sorted({p for task in deletions for p in task.others})
+        if source_hash is not None and any(t.rebuild and t.op is DocOp.REVISE for t in deletions):
+            source_hash = ""  # 지운 문서에 이 원본의 내용도 다시 넣어야 하므로 다음 실행에서 다시 컴파일한다.
         self._apply(source_key, source_hash, merged, deletions, requeue)
         for task in deletions:
             if task.keep_file:
@@ -315,9 +333,11 @@ class KnowledgeCompiler:
                     file=sys.stderr,
                 )
             elif task.others:
+                again = sorted({*task.others, source_key}) if source_hash == "" else task.others
                 print(
-                    f"경고 ({source_key}): 공유 문서 '{task.title}'의 철회 결과가 비어 문서를 삭제했습니다. "
-                    f"다음 원본은 다음 실행에서 다시 컴파일됩니다: {', '.join(task.others)}",
+                    f"경고 ({source_key}): 공유 문서 '{task.title}'의 병합 결과에 다른 원본의 내용이 "
+                    f"남지 않아 문서를 삭제했습니다. "
+                    f"다음 원본은 다음 실행에서 다시 컴파일되어 문서를 다시 만듭니다: {', '.join(again)}",
                     file=sys.stderr,
                 )
 
@@ -384,7 +404,8 @@ class KnowledgeCompiler:
             retract: 이 원본의 이전 기여분(없으면 None).
 
         Returns:
-            파일 지문과 다른 원본 기여분 길이를 담은 작업.
+            파일 지문, 다른 기여 원본 목록(`others`)과 그 기여분 길이, 사용자 수정 여부(`edited`)를
+            담은 작업.
         """
         path = wiki_path(self.wiki_dir, title)
         wiki_file, fingerprint = self._read_existing(title, path)
@@ -393,12 +414,17 @@ class KnowledgeCompiler:
         conflict_reason = row["conflict_reason"] if row else None
         other_chars = self._other_chars(row, source_key)
         op = DocOp.REVISE if retract is not None else DocOp.APPEND
+        others = ([p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
+                  if row is not None else [])
         if wiki_file is not None and wiki_file.body.strip():
+            # DB 행이 없는 파일은 사용자가 만든 문서이므로 직접 고친 문서로 본다.
+            edited = row is None or wiki_file.body.strip() != (row["content"] or "").strip()
             return _DocTask(title, op, path, content, wiki_file.body, conflict_reason, frontmatter,
-                            retract, fingerprint=fingerprint, other_chars=other_chars)
+                            retract, others, edited, fingerprint=fingerprint, other_chars=other_chars)
         if row is not None and not row["is_placeholder"]:
             return _DocTask(title, op, path, content, row["content"] or "", conflict_reason,
-                            frontmatter, retract, fingerprint=fingerprint, other_chars=other_chars)
+                            frontmatter, retract, others, fingerprint=fingerprint,
+                            other_chars=other_chars)
         return _DocTask(title, DocOp.CREATE, path, content, None, None, frontmatter,
                         fingerprint=fingerprint)
 
@@ -477,15 +503,31 @@ class KnowledgeCompiler:
         """`#`으로 시작하는 줄과 빈 줄을 빼면 남는 내용이 없는지 확인한다."""
         return all(not line.strip() or line.strip().startswith("#") for line in body.splitlines())
 
-    def _merge(self, task: _DocTask) -> _MergedDoc:
-        """병합 호출로 문서 하나의 새 본문을 만든다."""
+    def _merge(self, task: _DocTask) -> _MergedDoc | None:
+        """병합 호출로 문서 하나의 새 본문을 만든다.
+
+        Args:
+            task: 병합 작업.
+
+        Returns:
+            병합 결과. 직접 고치지 않은 공유 문서에서 모든 시도가 다른 원본의 내용을
+            지키지 못했으면 None(호출한 쪽이 문서를 지우고 기여 원본들을 다시 컴파일한다).
+
+        Raises:
+            SourceCompileError: 그 밖의 이유로 모든 시도가 실패했을 때.
+        """
         system, user = build_merge_prompt(
             task.title, task.current_body, task.retract, task.add, task.current_conflict_reason
         )
-        result = self._call_llm(
-            f"병합({task.title})", system, user, MergeResult, MERGE_SCHEMA_NAME,
-            lambda r: self._check_merge(task, r),
-        )
+        try:
+            result = self._call_llm(
+                f"병합({task.title})", system, user, MergeResult, MERGE_SCHEMA_NAME,
+                lambda r: self._check_merge(task, r),
+            )
+        except SourceCompileError as e:
+            if isinstance(e.__cause__, _SharedContentLost):
+                return None
+            raise
         return _MergedDoc(task, result)
 
     @staticmethod
@@ -497,7 +539,9 @@ class KnowledgeCompiler:
           빈 결과는 잘못된 응답이다(명세 5.4절 개정).
         - 추가: 결과가 기존 본문 길이의 `APPEND_MIN_LENGTH_RATIO` 미만이면 잘못된 응답이다.
         - 개정·철회: 다른 기여 원본이 있으면 결과가 그 기여분 길이 합의
-          `SHARED_MIN_LENGTH_RATIO` 미만일 때 잘못된 응답이다.
+          `SHARED_MIN_LENGTH_RATIO` 미만일 때 잘못된 응답이다. 직접 고치지 않은 문서라면
+          `_SharedContentLost`로 알려, 끝내 실패했을 때 문서를 다시 만들 수 있게 한다.
+          단, 직접 고치지 않은 문서의 빈 철회 결과는 바로 받아들인다(삭제 후 재컴파일, 명세 5.4절).
 
         Args:
             task: 병합 작업.
@@ -517,6 +561,8 @@ class KnowledgeCompiler:
                 raise _InvalidResponse(
                     f"철회 결과가 사용자가 직접 고친 공유 문서 '{task.title}'의 내용을 모두 지웁니다."
                 )
+            if task.others and empty:
+                return result
         elif empty:
             raise _InvalidResponse("병합 결과 본문에 제목 외의 내용이 없습니다.")
         current = task.current_body or ""
@@ -527,9 +573,16 @@ class KnowledgeCompiler:
             )
         if (task.op in (DocOp.REVISE, DocOp.RETRACT) and task.other_chars
                 and len(body.strip()) < SHARED_MIN_LENGTH_RATIO * task.other_chars):
-            raise _InvalidResponse(
+            detail = (
                 f"병합 결과({len(body.strip())}자)가 다른 기여 원본들의 기여분({task.other_chars}자)의 "
                 f"{SHARED_MIN_LENGTH_RATIO:.0%} 미만입니다(다른 원본의 내용 유실)."
+            )
+            if not task.edited:
+                raise _SharedContentLost(detail)
+            raise _InvalidResponse(
+                f"{detail} 사용자가 직접 고친 문서 '{task.title}'는 자동으로 다시 만들지 않습니다. "
+                f"문서에 다른 원본({', '.join(task.others)})의 내용을 직접 보충하거나, "
+                f"그 원본 파일을 수정해 다시 컴파일되게 한 뒤 다시 실행하세요."
             )
         return result
 
@@ -560,7 +613,9 @@ class KnowledgeCompiler:
                 return check(model.model_validate(raw))
             except Exception as e:  # LLM 통신 오류와 응답 검증 실패를 모두 재시도한다.
                 last_error = e
-        raise SourceCompileError(f"{label} 호출이 {attempts}회 모두 실패했습니다: {last_error}")
+        raise SourceCompileError(
+            f"{label} 호출이 {attempts}회 모두 실패했습니다: {last_error}"
+        ) from last_error
 
     def _apply(
         self,

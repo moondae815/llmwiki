@@ -120,25 +120,81 @@ def _shared_big_rag(ws: Any) -> None:
     _compile(ws, "b.txt", "b 원본", [plan(("RAG", big)), merged(f"# RAG\n\na의 기여분\n\n{big}")])
 
 
-@pytest.mark.parametrize("body", ["# RAG", "# RAG\n\na2"])
-def test_revise_dropping_other_sources_content_fails(ws, body):
+def test_revise_with_heading_only_body_fails(ws):
     _shared_big_rag(ws)
     ws.write("a.txt", "a 원본 수정")
     db_before, wiki_before = _db_state(ws), _wiki_state(ws)
-    llm = FakeLLM([plan(("RAG", "a2"))] + [merged(body)] * 3)
+    llm = FakeLLM([plan(("RAG", "a2"))] + [merged("# RAG")] * 3)
     assert ws.compiler(llm).compile_source("a.txt") is False
     assert llm.count("wiki_merge") == 3
     assert _db_state(ws) == db_before and _wiki_state(ws) == wiki_before
 
 
-def test_shared_retract_dropping_other_sources_content_fails(ws):
+def test_revise_dropping_other_sources_content_rebuilds_unedited_document(ws, capsys):
+    # 직접 고치지 않은 공유 문서: 재시도 후에도 다른 원본 내용이 빠지면 실패 대신
+    # 문서를 지우고 모든 기여 원본(자신 포함)을 다음 실행에서 다시 컴파일한다.
     _shared_big_rag(ws)
-    db_before, wiki_before = _db_state(ws), _wiki_state(ws)
+    ws.write("a.txt", "a 원본 수정")
+    capsys.readouterr()
+    llm = FakeLLM([plan(("RAG", "a2"))] + [merged("# RAG\n\na2")] * 3)
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert llm.count("wiki_merge") == 3
+    assert not os.path.exists(_path(ws, "RAG")) and ws.db.get_document("RAG") is None
+    assert ws.db.get_source_hash("a.txt") == "" and ws.db.get_source_hash("b.txt") == ""
+    err = capsys.readouterr().err
+    assert "RAG" in err and "a.txt" in err and "b.txt" in err
+
+    big = "b" * 3600
+    assert ws.compiler(FakeLLM([plan(("RAG", "a2")), merged("# RAG\n\na2")])).compile_source("a.txt") is True
+    llm_b = FakeLLM([plan(("RAG", big)), merged(f"# RAG\n\na2\n\n{big}")])
+    assert ws.compiler(llm_b).compile_source("b.txt") is True
+    assert read_wiki_file(_path(ws, "RAG")).body == f"# RAG\n\na2\n\n{big}"
+    assert ws.db.list_contributor_paths(ws.db.get_document("RAG")["id"]) == ["a.txt", "b.txt"]
+    assert ws.db.get_source_hash("a.txt") != "" and ws.db.get_source_hash("b.txt") != ""
+
+
+def test_shared_retract_dropping_other_sources_content_rebuilds_unedited_document(ws, capsys):
+    _shared_big_rag(ws)
     os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    capsys.readouterr()
     llm = FakeLLM([merged("# RAG\n\nb")] * 3)
-    assert ws.compiler(llm).remove_source("a.txt") is False
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 3
+    assert not os.path.exists(_path(ws, "RAG")) and ws.db.get_document("RAG") is None
+    assert ws.db.get_source_id("a.txt") is None and ws.db.get_source_hash("b.txt") == ""
+    err = capsys.readouterr().err
+    assert "RAG" in err and "b.txt" in err
+
+
+def test_shared_retract_empty_result_deletes_unedited_document_in_one_call(ws):
+    # 프롬프트가 지시한 빈 본문은 기여분이 길어도 바로 받아들여 삭제·재컴파일 경로로 간다.
+    _shared_big_rag(ws)
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    llm = FakeLLM([merged("")])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 1
+    assert ws.db.get_document("RAG") is None and ws.db.get_source_hash("b.txt") == ""
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_dropping_other_sources_content_fails_for_user_edited_document(ws, capsys, removed):
+    # 직접 고친 공유 문서는 지우지 않는다: 원본을 실패시키고 해결 방법을 알린다.
+    _shared_big_rag(ws)
+    _edit_body(_path(ws, "RAG"), "\n\nUSER_NOTE")
+    db_before, wiki_before = _db_state(ws), _wiki_state(ws)
+    capsys.readouterr()
+    if removed:
+        os.remove(os.path.join(ws.raw_dir, "a.txt"))
+        llm = FakeLLM([merged("# RAG\n\nUSER_NOTE")] * 3)
+        assert ws.compiler(llm).remove_source("a.txt") is False
+    else:
+        ws.write("a.txt", "a 원본 수정")
+        llm = FakeLLM([plan(("RAG", "a2"))] + [merged("# RAG\n\na2\n\nUSER_NOTE")] * 3)
+        assert ws.compiler(llm).compile_source("a.txt") is False
     assert llm.count("wiki_merge") == 3
     assert _db_state(ws) == db_before and _wiki_state(ws) == wiki_before
+    err = capsys.readouterr().err
+    assert "직접 고친" in err and "b.txt" in err and "다시 실행" in err
 
 
 def test_shared_retract_keeping_other_sources_content_passes(ws):
