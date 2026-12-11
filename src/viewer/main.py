@@ -107,17 +107,37 @@ def render_markdown_fallback(filepath: str, db_content: str) -> tuple[dict, str]
     return frontmatter, html
 
 @app.get("/api/documents")
-async def get_documents(request: Request, db=Depends(get_db)):
+async def get_documents(request: Request, db=Depends(get_db)) -> list[dict]:
+    """전체 문서 목록을 반환한다.
+
+    Args:
+        request: 요청 객체.
+        db: 주입된 WikiDatabase.
+
+    Returns:
+        is_placeholder를 포함한 문서 메타데이터 목록.
+    """
     cursor = db.conn.cursor()
-    cursor.execute("SELECT id, title, filepath, summary, mtime, has_conflict FROM documents")
+    cursor.execute("SELECT id, title, filepath, summary, mtime, has_conflict, is_placeholder FROM documents")
     rows = cursor.fetchall()
     return [dict(row) for row in rows]
 
 @app.get("/api/documents/{title}")
-async def get_document(title: str, request: Request, db=Depends(get_db)):
+async def get_document(title: str, request: Request, db=Depends(get_db)) -> dict:
+    """단일 문서를 렌더링하여 반환한다.
+
+    Args:
+        title: 문서 제목.
+        request: 요청 객체.
+        db: 주입된 WikiDatabase.
+
+    Returns:
+        문서 정보. has_conflict가 0이면 conflict_reason은 None이고,
+        아니면 파일 프론트매터 값, 없으면 DB 값이다.
+    """
     wiki_dir = getattr(request.app.state, "wiki_dir", _wiki_dir)
     cursor = db.conn.cursor()
-    cursor.execute("SELECT id, title, filepath, content, summary, mtime, has_conflict FROM documents WHERE title = ?", (title,))
+    cursor.execute("SELECT id, title, filepath, content, summary, mtime, has_conflict, conflict_reason FROM documents WHERE title = ?", (title,))
     row = cursor.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail=f"Document '{title}' not found")
@@ -137,6 +157,10 @@ async def get_document(title: str, request: Request, db=Depends(get_db)):
     
     conflict_val = frontmatter.get("conflict", doc["has_conflict"])
     has_conflict = parse_conflict(conflict_val)
+    conflict_reason: str | None = None
+    if has_conflict:
+        file_reason = frontmatter.get("conflict_reason")
+        conflict_reason = str(file_reason) if file_reason else (doc["conflict_reason"] or None)
         
     backlinks = db.get_backlinks(doc["id"])
     
@@ -147,14 +171,24 @@ async def get_document(title: str, request: Request, db=Depends(get_db)):
         "summary": doc["summary"],
         "mtime": doc["mtime"],
         "has_conflict": has_conflict,
+        "conflict_reason": conflict_reason,
         "html_content": html_content,
         "backlinks": backlinks
     }
 
 @app.get("/api/graph")
-async def get_graph(request: Request, db=Depends(get_db)):
+async def get_graph(request: Request, db=Depends(get_db)) -> dict:
+    """문서 그래프(노드와 링크)를 반환한다.
+
+    Args:
+        request: 요청 객체.
+        db: 주입된 WikiDatabase.
+
+    Returns:
+        is_placeholder를 포함한 nodes와 links.
+    """
     cursor = db.conn.cursor()
-    cursor.execute("SELECT id, title, has_conflict FROM documents")
+    cursor.execute("SELECT id, title, has_conflict, is_placeholder FROM documents")
     nodes = [dict(row) for row in cursor.fetchall()]
     
     cursor.execute("SELECT source_id AS source, target_id AS target FROM links")
@@ -166,10 +200,20 @@ async def get_graph(request: Request, db=Depends(get_db)):
     }
 
 @app.get("/api/search")
-async def search_documents(request: Request, q: str = Query(..., min_length=1), db=Depends(get_db)):
+async def search_documents(request: Request, q: str = Query(..., min_length=1), db=Depends(get_db)) -> list[dict]:
+    """제목 또는 본문으로 문서를 검색한다.
+
+    Args:
+        request: 요청 객체.
+        q: 검색어.
+        db: 주입된 WikiDatabase.
+
+    Returns:
+        is_placeholder를 포함한 일치 문서 목록.
+    """
     cursor = db.conn.cursor()
     cursor.execute(
-        "SELECT id, title, filepath, summary, mtime, has_conflict FROM documents WHERE title LIKE ? OR content LIKE ?",
+        "SELECT id, title, filepath, summary, mtime, has_conflict, is_placeholder FROM documents WHERE title LIKE ? OR content LIKE ?",
         (f"%{q}%", f"%{q}%")
     )
     rows = cursor.fetchall()

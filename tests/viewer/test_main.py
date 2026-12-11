@@ -90,3 +90,30 @@ def test_get_root(setup_api_env):
     response = client.get("/")
     assert response.status_code == 200
     assert "LLM Knowledge Wiki" in response.text or "LLM Wiki App Placeholder" in response.text
+
+
+def test_document_returns_conflict_reason_from_frontmatter_then_db(setup_api_env):
+    """충돌 사유는 파일 프론트매터가 우선이고, 없으면 DB 값, 충돌이 없으면 None이어야 한다."""
+    client, wiki_dir, db = setup_api_env
+    # DB에만 사유가 있는 경우: 파일을 제거해 DB 값으로 폴백
+    db.upsert_document("FastAPI", f"{wiki_dir}/FastAPI.md", "FastAPI 웹 프레임워크", 1,
+                       has_conflict=1, conflict_reason="DB사유")
+    os.remove(f"{wiki_dir}/FastAPI.md")
+    assert client.get("/api/documents/FastAPI").json()["conflict_reason"] == "DB사유"
+
+    # 파일 프론트매터가 있으면 파일 값이 우선
+    with open(f"{wiki_dir}/FastAPI.md", "w", encoding="utf-8") as f:
+        f.write("---\ntitle: FastAPI\nconflict: true\nconflict_reason: 파일사유\n---\n# FastAPI\n본문")
+    assert client.get("/api/documents/FastAPI").json()["conflict_reason"] == "파일사유"
+
+    # 충돌이 없는 문서는 None
+    assert client.get("/api/documents/Python").json()["conflict_reason"] is None
+
+
+def test_lists_include_is_placeholder(setup_api_env):
+    """문서 목록, 그래프 노드, 검색 결과에 is_placeholder가 포함되어야 한다."""
+    client, _, db = setup_api_env
+    db.upsert_document("Ghost", "Ghost.md", "", 0, is_placeholder=1)
+    assert {d["title"]: d["is_placeholder"] for d in client.get("/api/documents").json()}["Ghost"] == 1
+    assert {n["title"]: n["is_placeholder"] for n in client.get("/api/graph").json()["nodes"]}["Ghost"] == 1
+    assert {d["title"]: d["is_placeholder"] for d in client.get("/api/search", params={"q": "Ghost"}).json()}["Ghost"] == 1

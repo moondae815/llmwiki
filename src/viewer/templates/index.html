@@ -9,7 +9,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+KR:wght@300;400;500;700&display=swap" rel="stylesheet">
     <!-- D3.js CDN -->
-    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <script src="/static/vendor/d3.v7.min.js"></script>
     <style>
         :root {
             --bg-primary: hsl(222, 19%, 10%);
@@ -682,6 +682,9 @@
                 
                 // Show conflict banner
                 const banner = document.getElementById('conflict-banner');
+                const reasonEl = document.getElementById('conflict-reason-text');
+                if (!reasonEl.dataset.defaultText) reasonEl.dataset.defaultText = reasonEl.textContent;
+                reasonEl.textContent = doc.conflict_reason || reasonEl.dataset.defaultText;
                 if (doc.has_conflict) {
                     banner.classList.remove('hidden');
                 } else {

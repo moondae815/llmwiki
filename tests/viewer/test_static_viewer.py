@@ -9,3 +9,12 @@ def test_root_index_html_load():
     response = client.get("/")
     assert response.status_code == 200
     assert b"LLM Knowledge Wiki" in response.content
+
+
+def test_d3_served_locally_and_no_cdn_reference():
+    """폐쇄망을 위해 D3가 로컬에서 제공되고 CDN 참조가 없어야 한다."""
+    client = TestClient(app)
+    r = client.get("/static/vendor/d3.v7.min.js")
+    assert r.status_code == 200 and "d3js.org v7" in r.text[:200]
+    html = client.get("/").text
+    assert "/static/vendor/d3.v7.min.js" in html and "https://d3js.org" not in html
