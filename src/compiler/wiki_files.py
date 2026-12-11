@@ -1,0 +1,117 @@
+"""위키 마크다운 파일의 안전한 프론트매터 읽기·쓰기와 원자적 교체."""
+import os
+import tempfile
+from dataclasses import dataclass, field
+from typing import Any
+
+import yaml
+
+_COMPILER_KEYS = frozenset({"title", "summary", "sources", "conflict", "conflict_reason"})
+
+
+@dataclass
+class WikiFile:
+    """읽어 들인 위키 파일.
+
+    Attributes:
+        frontmatter: 파싱된 YAML 프론트매터(없거나 잘못되면 빈 딕셔너리).
+        body: 앞뒤 공백을 제거한 본문.
+    """
+
+    frontmatter: dict[str, Any] = field(default_factory=dict)
+    body: str = ""
+
+
+def read_wiki_file(path: str) -> WikiFile | None:
+    """위키 파일을 읽는다.
+
+    BOM과 CRLF를 허용한다. 첫 줄이 정확히 `---`이고 이후 정확히 `---`인 줄이
+    있을 때만 그 사이를 프론트매터로 보며, 매핑이 아니거나 파싱에 실패하면
+    프론트매터는 빈 딕셔너리로 두고 닫는 `---` 뒤를 본문으로 쓴다.
+
+    Args:
+        path: 읽을 파일 경로.
+
+    Returns:
+        WikiFile, 파일이 없으면 None.
+    """
+    try:
+        with open(path, "r", encoding="utf-8-sig", newline=None) as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    lines = text.split("\n")
+    if lines and lines[0] == "---":
+        for i in range(1, len(lines)):
+            if lines[i] == "---":
+                frontmatter: dict[str, Any] = {}
+                try:
+                    data = yaml.safe_load("\n".join(lines[1:i]))
+                    if isinstance(data, dict):
+                        frontmatter = data
+                except yaml.YAMLError:
+                    pass
+                return WikiFile(frontmatter, "\n".join(lines[i + 1:]).strip())
+    return WikiFile({}, text.strip())
+
+
+def build_frontmatter(
+    existing: dict[str, Any],
+    title: str,
+    summary: str,
+    sources: list[str],
+    conflict: bool,
+    conflict_reason: str,
+) -> dict[str, Any]:
+    """컴파일러 소유 키와 기존 사용자 키를 합쳐 프론트매터를 만든다.
+
+    Args:
+        existing: 기존 프론트매터(사용자가 추가한 키 보존용).
+        title: 문서 제목.
+        summary: 문서 요약.
+        sources: 출처 소스 키 목록.
+        conflict: 충돌 여부.
+        conflict_reason: 충돌 사유(충돌일 때만 기록).
+
+    Returns:
+        title, summary, sources, (충돌 시 conflict, conflict_reason), 나머지 기존 키 순서의 딕셔너리.
+    """
+    fm: dict[str, Any] = {"title": title, "summary": summary, "sources": list(sources)}
+    if conflict:
+        fm["conflict"] = True
+        fm["conflict_reason"] = conflict_reason
+    for key, value in existing.items():
+        if key not in _COMPILER_KEYS:
+            fm[key] = value
+    return fm
+
+
+def write_wiki_file(path: str, frontmatter: dict[str, Any], body: str) -> None:
+    """위키 파일을 같은 폴더의 임시 파일을 거쳐 원자적으로 쓴다.
+
+    Args:
+        path: 대상 파일 경로(상위 폴더가 없으면 생성).
+        frontmatter: 기록할 프론트매터.
+        body: 본문.
+
+    Returns:
+        None.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    content = (
+        "---\n"
+        + yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False)
+        + "---\n\n"
+        + body
+        + "\n"
+    )
+    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
