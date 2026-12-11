@@ -1,7 +1,7 @@
 import os
 import sqlite3
 import pytest
-from src.compiler.database import WikiDatabase
+from src.compiler.database import SchemaVersionError, WikiDatabase
 
 @pytest.fixture
 def temp_db(tmp_path):
@@ -126,3 +126,49 @@ def test_context_manager(tmp_path):
     # 블록을 나가면 close() 가 수행되므로 이후 접근 시 sqlite3.ProgrammingError 예외 발생
     with pytest.raises(sqlite3.ProgrammingError):
         db.conn.execute("SELECT 1")
+
+
+def test_new_db_sets_schema_version(temp_db):
+    assert temp_db.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+
+def test_old_schema_db_is_rejected(tmp_path):
+    p = tmp_path / "old.db"
+    c = sqlite3.connect(p); c.execute("CREATE TABLE documents (id INTEGER PRIMARY KEY)"); c.commit(); c.close()
+    with pytest.raises(SchemaVersionError, match="old.db"):
+        WikiDatabase(str(p))
+
+def test_nested_transaction_does_not_commit_midway(tmp_path):
+    db = WikiDatabase(str(tmp_path / "t.db"))
+    with pytest.raises(RuntimeError):
+        with db.transaction():
+            db.upsert_source("a.txt", "h1")          # 내부에서 transaction() 재진입
+            db.upsert_document("A", "A.md", "c", 0)
+            raise RuntimeError("boom")
+    assert db.get_source_hash("a.txt") is None and db.get_document("A") is None
+    db.close()
+
+def test_single_call_commits(tmp_path):
+    path = str(tmp_path / "t.db")
+    db = WikiDatabase(path); db.upsert_source("a.txt", "h1"); db.close()
+    db2 = WikiDatabase(path)
+    assert db2.get_source_hash("a.txt") == "h1"
+    db2.close()
+
+def test_contributions_roundtrip_and_cascade(temp_db):
+    sid = temp_db.upsert_source("a.txt", "h")
+    d1 = temp_db.upsert_document("A", "A.md", "c", 0); d2 = temp_db.upsert_document("B", "B.md", "c", 0)
+    temp_db.set_contribution(sid, d1, "x"); temp_db.set_contribution(sid, d2, "y"); temp_db.set_contribution(sid, d1, "x2")
+    assert temp_db.get_contributions_for_source(sid) == {"A": "x2", "B": "y"}
+    assert temp_db.count_contributors(d1) == 1 and temp_db.list_contributor_paths(d1) == ["a.txt"]
+    temp_db.delete_source("a.txt")
+    assert temp_db.count_contributors(d1) == 0
+
+def test_placeholder_helpers(temp_db):
+    a = temp_db.upsert_document("A", "A.md", "c", 0)
+    p = temp_db.upsert_document("P", "P.md", "", 0, is_placeholder=1)
+    q = temp_db.upsert_document("Q", "Q.md", "", 0, is_placeholder=1)
+    temp_db.add_link(a, p); temp_db.add_link(q, q)
+    assert temp_db.count_incoming_links(p) == 1 and temp_db.count_incoming_links(q) == 0
+    assert temp_db.delete_orphan_placeholders() == 1
+    assert temp_db.get_document("Q") is None and temp_db.get_document("P")["is_placeholder"] == 1
+    assert [r["title"] for r in temp_db.list_catalog()] == ["A", "P"]

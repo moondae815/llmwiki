@@ -1,118 +1,350 @@
 import os
 import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Iterator, Optional
+
+SCHEMA_VERSION = 2
+
+
+class SchemaVersionError(RuntimeError):
+    """DB 파일의 스키마 버전이 현재 코드가 기대하는 버전과 다를 때 발생한다."""
+
 
 class WikiDatabase:
-    def __init__(self, db_path):
+    """위키 메타데이터(원본, 문서, 기여분, 링크)를 저장하는 SQLite 래퍼."""
+
+    def __init__(self, db_path: str) -> None:
+        """DB를 열고 스키마 v2를 보장한다.
+
+        Args:
+            db_path: SQLite 파일 경로. 상위 디렉터리는 필요하면 생성한다.
+
+        Raises:
+            SchemaVersionError: 기존 DB의 user_version이 SCHEMA_VERSION과 다를 때.
+        """
         self.db_path = db_path
-        # Ensure parent directory exists to prevent OperationalError
         db_dir = os.path.dirname(db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
-        # Allow row access like dicts
         self.conn.row_factory = sqlite3.Row
-        self._init_db()
+        self.conn.execute("PRAGMA foreign_keys = ON;")
+        self._depth = 0
+        try:
+            self._init_db()
+        except Exception:
+            self.conn.close()
+            raise
 
-    def __enter__(self):
+    def __enter__(self) -> "WikiDatabase":
+        """컨텍스트 매니저 진입. 자기 자신을 반환한다."""
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """컨텍스트 매니저 종료 시 연결을 닫는다."""
         self.close()
 
-    def _init_db(self):
-        cursor = self.conn.cursor()
-        # Enable Foreign Key support
-        cursor.execute("PRAGMA foreign_keys = ON;")
-        
-        # Sources table: file path and source hash for change detection
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS sources (
-                filepath TEXT PRIMARY KEY,
-                hash TEXT NOT NULL
-            );
-        """)
-        
-        # Documents table: metadata about wiki documents
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS documents (
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """재진입 가능한 트랜잭션 블록.
+
+        가장 바깥 블록이 정상 종료하면 커밋하고, 어느 깊이에서든 예외가 나면
+        가장 바깥에서 롤백한 뒤 예외를 다시 올린다.
+        """
+        self._depth += 1
+        try:
+            yield
+        except BaseException:
+            if self._depth == 1:
+                self.conn.rollback()
+            raise
+        else:
+            if self._depth == 1:
+                self.conn.commit()
+        finally:
+            self._depth -= 1
+
+    def _init_db(self) -> None:
+        """테이블 존재 여부로 새 DB/기존 DB를 판정하고 스키마를 준비한다."""
+        has_documents = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'"
+        ).fetchone()
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if has_documents and version != SCHEMA_VERSION:
+            raise SchemaVersionError(
+                f"DB 스키마 버전({version})이 현재 버전({SCHEMA_VERSION})과 다릅니다. "
+                f"DB 파일을 삭제하고 다시 컴파일하세요: {self.db_path}"
+            )
+        if has_documents:
+            return
+        statements = [
+            """CREATE TABLE IF NOT EXISTS sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT UNIQUE NOT NULL,
+                hash TEXT NOT NULL,
+                compiled_at TEXT
+            )""",
+            """CREATE TABLE IF NOT EXISTS documents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT UNIQUE NOT NULL,
                 filepath TEXT NOT NULL,
                 content TEXT,
                 summary TEXT,
                 mtime INTEGER NOT NULL,
-                has_conflict INTEGER NOT NULL DEFAULT 0
-            );
-        """)
-        
-        # Links table: stores bidirectional relationships (backlinks) between documents
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS links (
+                has_conflict INTEGER NOT NULL DEFAULT 0,
+                conflict_reason TEXT,
+                is_placeholder INTEGER NOT NULL DEFAULT 0
+            )""",
+            """CREATE TABLE IF NOT EXISTS contributions (
+                source_id INTEGER NOT NULL,
+                document_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY (source_id, document_id),
+                FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE,
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            )""",
+            """CREATE TABLE IF NOT EXISTS links (
                 source_id INTEGER,
                 target_id INTEGER,
                 PRIMARY KEY (source_id, target_id),
                 FOREIGN KEY (source_id) REFERENCES documents(id) ON DELETE CASCADE,
                 FOREIGN KEY (target_id) REFERENCES documents(id) ON DELETE CASCADE
-            );
-        """)
+            )""",
+        ]
+        for stmt in statements:
+            self.conn.execute(stmt)
+        self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self.conn.commit()
 
-    def upsert_source(self, filepath, hash_val):
-        with self.conn:
-            cursor = self.conn.cursor()
-            cursor.execute("""
-                INSERT INTO sources (filepath, hash)
-                VALUES (?, ?)
-                ON CONFLICT(filepath) DO UPDATE SET hash=excluded.hash
-            """, (filepath, hash_val))
+    # ---- 원본 ----
 
-    def get_source_hash(self, filepath):
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT hash FROM sources WHERE filepath = ?", (filepath,))
-        row = cursor.fetchone()
+    def upsert_source(self, filepath: str, hash_val: str) -> int:
+        """원본 행을 추가하거나 해시와 compiled_at을 갱신한다.
+
+        Args:
+            filepath: raw_dir 기준 상대 경로.
+            hash_val: 파일 내용의 SHA-256 해시.
+
+        Returns:
+            원본 행의 id.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        with self.transaction():
+            rows = self.conn.execute(
+                """
+                INSERT INTO sources (filepath, hash, compiled_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(filepath) DO UPDATE SET
+                    hash=excluded.hash, compiled_at=excluded.compiled_at
+                RETURNING id
+                """,
+                (filepath, hash_val, now),
+            ).fetchall()
+            return int(rows[0]["id"])
+
+    def get_source_hash(self, filepath: str) -> Optional[str]:
+        """원본의 저장된 해시를 반환한다. 없으면 None."""
+        row = self.conn.execute(
+            "SELECT hash FROM sources WHERE filepath = ?", (filepath,)
+        ).fetchone()
         return row["hash"] if row else None
 
-    def upsert_document(self, title, filepath, content, mtime, summary=None, has_conflict=0):
-        with self.conn:
-            cursor = self.conn.cursor()
-            cursor.execute("""
-                INSERT INTO documents (title, filepath, content, summary, mtime, has_conflict)
-                VALUES (?, ?, ?, ?, ?, ?)
+    def get_source_id(self, filepath: str) -> Optional[int]:
+        """원본의 id를 반환한다. 없으면 None."""
+        row = self.conn.execute(
+            "SELECT id FROM sources WHERE filepath = ?", (filepath,)
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    def list_source_paths(self) -> list[str]:
+        """등록된 모든 원본 경로를 정렬하여 반환한다."""
+        rows = self.conn.execute(
+            "SELECT filepath FROM sources ORDER BY filepath"
+        ).fetchall()
+        return [r["filepath"] for r in rows]
+
+    def delete_source(self, filepath: str) -> None:
+        """원본 행을 삭제한다(해당 기여분은 연쇄 삭제)."""
+        with self.transaction():
+            self.conn.execute("DELETE FROM sources WHERE filepath = ?", (filepath,))
+
+    # ---- 문서 ----
+
+    def upsert_document(
+        self,
+        title: str,
+        filepath: str,
+        content: str,
+        mtime: int,
+        summary: Optional[str] = None,
+        has_conflict: int = 0,
+        conflict_reason: Optional[str] = None,
+        is_placeholder: int = 0,
+    ) -> int:
+        """문서를 제목 기준으로 추가하거나 갱신한다.
+
+        Args:
+            title: 문서 제목(고유).
+            filepath: wiki_dir 기준 파일명.
+            content: 프론트매터를 뺀 본문.
+            mtime: 수정 시각(정수).
+            summary: 요약.
+            has_conflict: 모순 플래그(0/1).
+            conflict_reason: 모순 사유.
+            is_placeholder: 자리표시 문서 여부(0/1).
+
+        Returns:
+            문서 id.
+        """
+        with self.transaction():
+            rows = self.conn.execute(
+                """
+                INSERT INTO documents
+                    (title, filepath, content, summary, mtime,
+                     has_conflict, conflict_reason, is_placeholder)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(title) DO UPDATE SET
                     filepath=excluded.filepath,
                     content=excluded.content,
                     summary=excluded.summary,
                     mtime=excluded.mtime,
-                    has_conflict=excluded.has_conflict
+                    has_conflict=excluded.has_conflict,
+                    conflict_reason=excluded.conflict_reason,
+                    is_placeholder=excluded.is_placeholder
                 RETURNING id
-            """, (title, filepath, content, summary, mtime, has_conflict))
-            row = cursor.fetchone()
-            return row["id"] if row else None
+                """,
+                (title, filepath, content, summary, mtime,
+                 has_conflict, conflict_reason, is_placeholder),
+            ).fetchall()
+            return int(rows[0]["id"])
 
-    def add_link(self, source_id, target_id):
-        with self.conn:
-            cursor = self.conn.cursor()
-            cursor.execute("""
-                INSERT OR IGNORE INTO links (source_id, target_id)
-                VALUES (?, ?)
-            """, (source_id, target_id))
+    def get_document(self, title: str) -> Optional[dict[str, Any]]:
+        """제목으로 문서의 전 컬럼을 조회한다. 없으면 None."""
+        row = self.conn.execute(
+            "SELECT * FROM documents WHERE title = ?", (title,)
+        ).fetchone()
+        return dict(row) if row else None
 
-    def clear_document_links(self, source_id):
-        with self.conn:
-            cursor = self.conn.cursor()
-            cursor.execute("DELETE FROM links WHERE source_id = ?", (source_id,))
+    def list_catalog(self) -> list[dict[str, Any]]:
+        """제목순으로 title, summary, is_placeholder 목록을 반환한다."""
+        rows = self.conn.execute(
+            "SELECT title, summary, is_placeholder FROM documents ORDER BY title"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
-    def get_backlinks(self, target_id):
-        cursor = self.conn.cursor()
-        cursor.execute("""
+    def delete_document(self, doc_id: int) -> None:
+        """문서를 삭제한다(링크와 기여분은 연쇄 삭제)."""
+        with self.transaction():
+            self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+
+    def count_incoming_links(self, doc_id: int) -> int:
+        """문서로 들어오는 링크 수를 반환한다(자기 자신에서 오는 링크 제외)."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM links WHERE target_id = ? AND source_id != ?",
+            (doc_id, doc_id),
+        ).fetchone()
+        return int(row[0])
+
+    def delete_orphan_placeholders(self) -> int:
+        """들어오는 링크가 없는 자리표시 문서를 삭제하고 삭제 수를 반환한다."""
+        with self.transaction():
+            cur = self.conn.execute(
+                """
+                DELETE FROM documents
+                WHERE is_placeholder = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM links
+                      WHERE links.target_id = documents.id
+                        AND links.source_id != documents.id
+                  )
+                """
+            )
+            return cur.rowcount
+
+    # ---- 기여분 ----
+
+    def set_contribution(self, source_id: int, document_id: int, content: str) -> None:
+        """원본이 문서에 기여한 내용을 저장(upsert)한다."""
+        with self.transaction():
+            self.conn.execute(
+                """
+                INSERT INTO contributions (source_id, document_id, content)
+                VALUES (?, ?, ?)
+                ON CONFLICT(source_id, document_id) DO UPDATE SET content=excluded.content
+                """,
+                (source_id, document_id, content),
+            )
+
+    def delete_contribution(self, source_id: int, document_id: int) -> None:
+        """원본-문서 기여분 한 건을 삭제한다."""
+        with self.transaction():
+            self.conn.execute(
+                "DELETE FROM contributions WHERE source_id = ? AND document_id = ?",
+                (source_id, document_id),
+            )
+
+    def get_contributions_for_source(self, source_id: int) -> dict[str, str]:
+        """원본의 기여분을 {문서 제목: 내용} 형태로 반환한다."""
+        rows = self.conn.execute(
+            """
+            SELECT d.title AS title, c.content AS content
+            FROM contributions c JOIN documents d ON d.id = c.document_id
+            WHERE c.source_id = ?
+            """,
+            (source_id,),
+        ).fetchall()
+        return {r["title"]: r["content"] for r in rows}
+
+    def count_contributors(self, document_id: int) -> int:
+        """문서에 기여한 원본 수를 반환한다."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM contributions WHERE document_id = ?", (document_id,)
+        ).fetchone()
+        return int(row[0])
+
+    def list_contributor_paths(self, document_id: int) -> list[str]:
+        """문서에 기여한 원본 경로를 정렬하여 반환한다."""
+        rows = self.conn.execute(
+            """
+            SELECT s.filepath AS filepath
+            FROM contributions c JOIN sources s ON s.id = c.source_id
+            WHERE c.document_id = ?
+            ORDER BY s.filepath
+            """,
+            (document_id,),
+        ).fetchall()
+        return [r["filepath"] for r in rows]
+
+    # ---- 링크 ----
+
+    def add_link(self, source_id: int, target_id: int) -> None:
+        """문서 간 링크를 추가한다(중복은 무시)."""
+        with self.transaction():
+            self.conn.execute(
+                "INSERT OR IGNORE INTO links (source_id, target_id) VALUES (?, ?)",
+                (source_id, target_id),
+            )
+
+    def clear_document_links(self, source_id: int) -> None:
+        """문서에서 나가는 모든 링크를 삭제한다."""
+        with self.transaction():
+            self.conn.execute("DELETE FROM links WHERE source_id = ?", (source_id,))
+
+    def get_backlinks(self, target_id: int) -> list[dict[str, Any]]:
+        """대상 문서를 링크하는 문서들(id, title, filepath, content, mtime)을 반환한다."""
+        rows = self.conn.execute(
+            """
             SELECT d.id, d.title, d.filepath, d.content, d.mtime
             FROM documents d
             JOIN links l ON d.id = l.source_id
             WHERE l.target_id = ?
-        """, (target_id,))
-        rows = cursor.fetchall()
+            """,
+            (target_id,),
+        ).fetchall()
         return [dict(row) for row in rows]
 
-    def close(self):
+    def close(self) -> None:
+        """DB 연결을 닫는다."""
         if self.conn:
             self.conn.close()
