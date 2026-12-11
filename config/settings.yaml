@@ -1,3 +1,10 @@
-provider: "openai"
-model: "gpt-4o-mini"
+provider: "ollama"            # "openai" | "ollama"
+model: "llmwiki-qwen"         # 6.4절의 Modelfile로 만든 이름
 ollama_url: "http://localhost:11434/v1"
+temperature: 0
+reasoning_effort: null        # null이면 모델 기본값, "none"이면 사고 과정 끔
+structured_output: "json_schema"
+max_input_chars: 80000
+max_documents_per_source: 8
+max_retries: 2
+request_timeout_seconds: 600

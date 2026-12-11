@@ -1,8 +1,8 @@
-pytest
-openai
-pyyaml
-fastapi
-uvicorn
-markdown
-jinja2
-httpx
+pytest==9.2.0
+openai==3.66.0
+pyyaml==6.0.4
+fastapi==0.167.0
+uvicorn==0.56.0
+markdown==3.11.4
+httpx==0.29.0
+pydantic==2.14.4
