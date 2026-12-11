@@ -21,6 +21,7 @@ from src.compiler.prompts import (
 )
 from src.compiler.titles import resolve_title, rewrite_links, wiki_path
 from src.compiler.wiki_files import (
+    WikiFile,
     WikiFileError,
     build_frontmatter,
     read_wiki_file,
@@ -117,6 +118,7 @@ class _DocTask:
     current_body: str | None
     current_conflict_reason: str | None
     frontmatter: dict[str, Any] = field(default_factory=dict)
+    retract: str | None = None
 
 
 @dataclass
@@ -171,6 +173,27 @@ class KnowledgeCompiler:
             return False
         return True
 
+    def remove_source(self, source_key: str) -> bool:
+        """삭제된 원본의 기여분을 철회하고 `sources` 행을 지운다(계획 호출 없음).
+
+        Args:
+            source_key: raw_dir 기준 원본 키('/' 구분).
+
+        Returns:
+            성공하거나 DB에 없는 키면 True. 실패하면 사유를 stderr에 출력하고 False
+            (이때 `sources` 행과 기여분, 파일은 그대로 남는다).
+        """
+        try:
+            source_id = self.db.get_source_id(source_key)
+            if source_id is None:
+                return True
+            old = self.db.get_contributions_for_source(source_id)
+            self._process(source_key, None, [], old)
+        except (SourceCompileError, WikiFileError, OSError, sqlite3.Error) as e:
+            print(f"원본 삭제 반영 실패 ({source_key}): {e}", file=sys.stderr)
+            return False
+        return True
+
     def update_index_file(self) -> None:
         """자리표시를 뺀 전체 문서를 제목순으로 나열한 INDEX.md를 쓴다.
 
@@ -190,10 +213,37 @@ class KnowledgeCompiler:
     def _compile(self, source_key: str) -> None:
         """읽기 → 계획 → 작업 결정 → 병합 → 반영을 수행한다. 실패는 예외로 알린다."""
         text, source_hash = self._read_source(source_key)
-        planned = self._plan(source_key, text) if text.strip() else []
-        tasks = [self._decide(title, content) for title, content in planned]
-        merged = [self._merge(task) for task in tasks]
-        self._apply(source_key, source_hash, merged)
+        source_id = self.db.get_source_id(source_key)
+        old = self.db.get_contributions_for_source(source_id) if source_id is not None else {}
+        planned = self._plan(source_key, text, old) if text.strip() else []
+        self._process(source_key, source_hash, planned, old)
+
+    def _process(
+        self,
+        source_key: str,
+        source_hash: str | None,
+        planned: list[tuple[str, str]],
+        old: dict[str, str],
+    ) -> None:
+        """작업 결정 → 병합 → 반영. `source_hash`가 None이면 삭제된 원본으로 처리한다.
+
+        병합 순서: 계획 문서(계획 순서) → OLD에만 있는 문서(제목순).
+        """
+        tasks = [self._decide(title, content, old.get(title)) for title, content in planned]
+        new_titles = {title for title, _ in planned}
+        tasks += [self._decide_old_only(title, old[title]) for title in sorted(old) if title not in new_titles]
+        merged: list[_MergedDoc] = []
+        deletions: list[_DocTask] = []
+        for task in tasks:
+            if task.op is DocOp.DELETE:
+                deletions.append(task)
+                continue
+            m = self._merge(task)
+            if task.op is DocOp.RETRACT and self._is_empty_body(m.result.body):
+                deletions.append(task)
+            else:
+                merged.append(m)
+        self._apply(source_key, source_hash, merged, deletions)
 
     def _read_source(self, source_key: str) -> tuple[str, str]:
         """원본을 읽어 (텍스트, SHA-256 해시)를 반환한다. 해시는 읽은 바이트로 계산한다."""
@@ -206,23 +256,30 @@ class KnowledgeCompiler:
             raise SourceCompileError(f"원본이 UTF-8 형식이 아닙니다: {e}") from e
         return text, hashlib.sha256(data).hexdigest()
 
-    def _plan(self, source_key: str, text: str) -> list[tuple[str, str]]:
-        """계획 호출로 (정식 제목, 내용) 목록을 얻고 문서 수 한도를 적용한다."""
+    def _plan(self, source_key: str, text: str, old: dict[str, str]) -> list[tuple[str, str]]:
+        """계획 호출로 (정식 제목, 내용) 목록을 얻고 문서 수 한도를 적용한다.
+
+        한도: 이전 기여 문서(`old`)는 모두 유지하고, 남은 자리에 새 문서를 계획 순서대로 넣는다.
+        결과는 계획 순서를 따른다.
+        """
         catalog = self.db.list_catalog()
         existing = [item["title"] for item in catalog]
         limit = self.settings.max_documents_per_source
-        system, user = build_plan_prompt(text, catalog, [], limit)
+        system, user = build_plan_prompt(text, catalog, sorted(old), limit)
         documents = self._call_llm(
             "계획", system, user, PlanResult, PLAN_SCHEMA_NAME,
             lambda result: self._resolve_plan(result, existing),
         )
-        if len(documents) > limit:
-            dropped = ", ".join(title for title, _ in documents[limit:])
+        new_titles = [title for title, _ in documents if title not in old]
+        room = max(0, limit - (len(documents) - len(new_titles)))
+        dropped = new_titles[room:]
+        if dropped:
             print(
-                f"경고 ({source_key}): 문서 수 한도({limit}개)를 넘어 다음 문서를 제외했습니다: {dropped}",
+                f"경고 ({source_key}): 문서 수 한도({limit}개)를 넘어 다음 문서를 제외했습니다: "
+                f"{', '.join(dropped)}",
                 file=sys.stderr,
             )
-        return documents[:limit]
+        return [(title, content) for title, content in documents if title not in dropped]
 
     def _resolve_plan(self, result: PlanResult, existing: list[str]) -> list[tuple[str, str]]:
         """계획의 제목을 정식 제목으로 맞추고 같은 제목의 내용을 합친다(InvalidTitleError는 재시도 대상)."""
@@ -233,23 +290,60 @@ class KnowledgeCompiler:
             contents.setdefault(title, []).append(doc.content)
         return [(title, "\n\n".join(parts)) for title, parts in contents.items()]
 
-    def _decide(self, title: str, content: str) -> _DocTask:
-        """문서 하나의 작업 종류와 병합 입력(현재 본문 등)을 정한다."""
+    def _decide(self, title: str, content: str, retract: str | None = None) -> _DocTask:
+        """계획에 나온 문서 하나의 작업 종류와 병합 입력(현재 본문 등)을 정한다.
+
+        `retract`(이 원본의 이전 기여분)가 있으면 개정, 아니면 생성/추가다.
+        """
         path = wiki_path(self.wiki_dir, title)
-        wiki_file = read_wiki_file(path)
+        wiki_file = self._read_existing(title, path)
         row = self.db.get_document(title)
         conflict_reason = row["conflict_reason"] if row else None
+        op = DocOp.REVISE if retract is not None else DocOp.APPEND
         if wiki_file is not None:
-            if not wiki_file.frontmatter and self._has_frontmatter_marker(path):
-                print(
-                    f"경고: '{title}' 문서의 프론트매터를 해석할 수 없어 사용자 키가 유실될 수 있습니다: {path}",
-                    file=sys.stderr,
-                )
-            return _DocTask(title, DocOp.APPEND, path, content, wiki_file.body,
-                            conflict_reason, wiki_file.frontmatter)
+            return _DocTask(title, op, path, content, wiki_file.body,
+                            conflict_reason, wiki_file.frontmatter, retract)
         if row is not None and not row["is_placeholder"]:
-            return _DocTask(title, DocOp.APPEND, path, content, row["content"] or "", conflict_reason)
+            return _DocTask(title, op, path, content, row["content"] or "", conflict_reason,
+                            retract=retract)
         return _DocTask(title, DocOp.CREATE, path, content, None, None)
+
+    def _decide_old_only(self, title: str, retract: str) -> _DocTask:
+        """이 원본이 이전에만 기여한 문서의 작업(철회 또는 삭제)을 정한다(명세 5.2절 표, 5.4절).
+
+        다른 기여 원본이 있으면 철회. 유일한 기여 원본이면 디스크 본문과 DB `content`를
+        strip 후 비교해 같거나 파일이 없으면 삭제, 다르면(사용자가 고침) 철회한다.
+        """
+        path = wiki_path(self.wiki_dir, title)
+        row = self.db.get_document(title)
+        if row is None:
+            raise SourceCompileError(f"기여분이 가리키는 문서 '{title}'이(가) DB에 없습니다.")
+        wiki_file = self._read_existing(title, path)
+        db_body = row["content"] or ""
+        if self.db.count_contributors(row["id"]) <= 1 and (
+            wiki_file is None or wiki_file.body.strip() == db_body.strip()
+        ):
+            return _DocTask(title, DocOp.DELETE, path, None, None, None)
+        if wiki_file is not None:
+            return _DocTask(title, DocOp.RETRACT, path, None, wiki_file.body,
+                            row["conflict_reason"], wiki_file.frontmatter, retract)
+        return _DocTask(title, DocOp.RETRACT, path, None, db_body, row["conflict_reason"],
+                        retract=retract)
+
+    def _read_existing(self, title: str, path: str) -> WikiFile | None:
+        """위키 파일을 읽고, 프론트매터를 해석할 수 없으면 경고한다. 파일이 없으면 None."""
+        wiki_file = read_wiki_file(path)
+        if wiki_file is not None and not wiki_file.frontmatter and self._has_frontmatter_marker(path):
+            print(
+                f"경고: '{title}' 문서의 프론트매터를 해석할 수 없어 사용자 키가 유실될 수 있습니다: {path}",
+                file=sys.stderr,
+            )
+        return wiki_file
+
+    @staticmethod
+    def _is_empty_body(body: str) -> bool:
+        """`#`으로 시작하는 줄과 빈 줄을 빼면 남는 내용이 없는지 확인한다."""
+        return all(not line.strip() or line.strip().startswith("#") for line in body.splitlines())
 
     @staticmethod
     def _has_frontmatter_marker(path: str) -> bool:
@@ -260,7 +354,7 @@ class KnowledgeCompiler:
     def _merge(self, task: _DocTask) -> _MergedDoc:
         """병합 호출로 문서 하나의 새 본문을 만든다."""
         system, user = build_merge_prompt(
-            task.title, task.current_body, None, task.add, task.current_conflict_reason
+            task.title, task.current_body, task.retract, task.add, task.current_conflict_reason
         )
         result = self._call_llm(
             f"병합({task.title})", system, user, MergeResult, MERGE_SCHEMA_NAME,
@@ -270,8 +364,8 @@ class KnowledgeCompiler:
 
     @staticmethod
     def _check_merge(task: _DocTask, result: MergeResult) -> MergeResult:
-        """병합 응답의 추가 검증(빈 본문, 추가 작업의 내용 유실)."""
-        if not result.body.strip():
+        """병합 응답의 추가 검증(빈 본문, 추가 작업의 내용 유실). 철회에서는 빈 본문이 유효하다."""
+        if task.op is not DocOp.RETRACT and not result.body.strip():
             raise _InvalidResponse("병합 결과 본문이 비어 있습니다.")
         current = task.current_body or ""
         if task.op is DocOp.APPEND and len(result.body) < APPEND_MIN_LENGTH_RATIO * len(current):
@@ -310,10 +404,17 @@ class KnowledgeCompiler:
                 last_error = e
         raise SourceCompileError(f"{label} 호출이 {attempts}회 모두 실패했습니다: {last_error}")
 
-    def _apply(self, source_key: str, source_hash: str, merged: list[_MergedDoc]) -> None:
-        """DB 트랜잭션 하나 안에서 문서·기여분·링크·해시를 반영하고 마지막에 파일을 쓴다.
+    def _apply(
+        self,
+        source_key: str,
+        source_hash: str | None,
+        merged: list[_MergedDoc],
+        deletions: list[_DocTask],
+    ) -> None:
+        """DB 트랜잭션 하나 안에서 문서·기여분·링크·삭제·해시를 반영하고 마지막에 파일을 쓰고 지운다.
 
-        파일 쓰기에서 예외가 나면 트랜잭션 전체가 롤백된다. 예외는 잡지 않고 올린다.
+        `source_hash`가 None이면 원본 해시를 기록하는 대신 `sources` 행을 지운다.
+        파일 작업에서 예외가 나면 트랜잭션 전체가 롤백된다. 예외는 잡지 않고 올린다.
         """
         own_titles = [m.task.title for m in merged]
         all_titles = [item["title"] for item in self.db.list_catalog()]
@@ -333,12 +434,23 @@ class KnowledgeCompiler:
                     has_conflict=1 if r.conflict_detected else 0,
                     conflict_reason=r.conflict_reason if r.conflict_detected else None,
                 )
-            source_id = self.db.upsert_source(source_key, source_hash)
+            if source_hash is not None:
+                source_id = self.db.upsert_source(source_key, source_hash)
+            else:
+                source_id = self.db.get_source_id(source_key)
+                if source_id is None:
+                    raise SourceCompileError("DB에 원본 행이 없습니다.")
             for m in merged:
-                self.db.set_contribution(source_id, doc_ids[m.task.title], m.task.add or "")
+                if m.task.op is DocOp.RETRACT:
+                    self.db.delete_contribution(source_id, doc_ids[m.task.title])
+                else:
+                    self.db.set_contribution(source_id, doc_ids[m.task.title], m.task.add or "")
             for title, (_, targets) in bodies.items():
                 self._replace_links(doc_ids[title], title, targets, now)
-            if merged:
+            self._delete_documents(deletions, now)
+            if source_hash is None:
+                self.db.delete_source(source_key)
+            if merged or deletions:
                 self.db.delete_orphan_placeholders()
             for m in merged:
                 r = m.result
@@ -348,6 +460,40 @@ class KnowledgeCompiler:
                     r.conflict_detected, r.conflict_reason,
                 )
                 write_wiki_file(m.task.path, frontmatter, bodies[m.task.title][0])
+            for task in deletions:
+                try:
+                    os.remove(task.path)
+                except FileNotFoundError:
+                    pass
+
+    def _delete_documents(self, deletions: list[_DocTask], now: int) -> None:
+        """삭제 대상 문서를 지우거나, 다른 문서가 링크하면 자리표시로 바꾼다(명세 5.4절).
+
+        들어오는 링크를 셀 때 자기 자신과 같은 작업에서 삭제되는 문서에서 오는 링크는 무시한다.
+        자리표시로 바꿀 때는 본문·요약·충돌을 비우고, 나가는 링크와 모든 기여분을 지운다.
+        """
+        ids = {task.title: self._document_id(task.title) for task in deletions}
+        deleting = set(ids.values())
+        for task in deletions:
+            doc_id = ids[task.title]
+            linked = any(b["id"] not in deleting for b in self.db.get_backlinks(doc_id))
+            if not linked:
+                self.db.delete_document(doc_id)
+                continue
+            self.db.upsert_document(task.title, f"{task.title}.md", "", now, summary=None,
+                                    has_conflict=0, conflict_reason=None, is_placeholder=1)
+            self.db.clear_document_links(doc_id)
+            for path in self.db.list_contributor_paths(doc_id):
+                source_id = self.db.get_source_id(path)
+                if source_id is not None:
+                    self.db.delete_contribution(source_id, doc_id)
+
+    def _document_id(self, title: str) -> int:
+        """문서 id를 반환한다. 행이 없으면 SourceCompileError."""
+        row = self.db.get_document(title)
+        if row is None:
+            raise SourceCompileError(f"문서 '{title}'이(가) DB에 없습니다.")
+        return int(row["id"])
 
     def _replace_links(self, doc_id: int, title: str, targets: list[str], now: int) -> None:
         """문서의 나가는 링크를 교체하고, 없는 대상은 자리표시로 만든다(자기 링크 제외)."""
