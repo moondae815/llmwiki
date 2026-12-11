@@ -22,6 +22,11 @@ def test_merge_prompt_sections_present_only_when_given():
     assert "NEW_PART" in user and "None" not in user
 
 
+def test_merge_prompt_has_language_rule():
+    system, _ = build_merge_prompt("A", "CUR_BODY", None, "NEW_PART", None)
+    assert "언어로 작성합니다" in system
+
+
 def test_models_forbid_extra_and_require_all_fields():
     with pytest.raises(ValidationError):
         MergeResult.model_validate({"body": "b", "summary": "s", "conflict_detected": False})

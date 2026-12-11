@@ -21,10 +21,13 @@ class WikiFile:
     Attributes:
         frontmatter: 파싱된 YAML 프론트매터(없거나 잘못되면 빈 딕셔너리).
         body: 앞뒤 공백을 제거한 본문.
+        frontmatter_error: 프론트매터 블록에 내용이 있는데 매핑으로 해석하지 못했거나,
+            첫 줄이 `---`인데 닫는 `---`가 없을 때 True. 빈 블록(`---`/`---`, `{}`)은 오류가 아니다.
     """
 
     frontmatter: dict[str, Any] = field(default_factory=dict)
     body: str = ""
+    frontmatter_error: bool = False
 
 
 def read_wiki_file(path: str) -> WikiFile | None:
@@ -32,7 +35,8 @@ def read_wiki_file(path: str) -> WikiFile | None:
 
     BOM과 CRLF를 허용한다. 첫 줄이 정확히 `---`이고 이후 정확히 `---`인 줄이
     있을 때만 그 사이를 프론트매터로 보며, 매핑이 아니거나 파싱에 실패하면
-    프론트매터는 빈 딕셔너리로 두고 닫는 `---` 뒤를 본문으로 쓴다.
+    프론트매터는 빈 딕셔너리로 두고 닫는 `---` 뒤를 본문으로 쓴다. 블록에 내용이 있는데
+    매핑이 아니거나, 닫는 `---`가 없으면 `frontmatter_error`를 True로 표시한다.
 
     Args:
         path: 읽을 파일 경로.
@@ -54,14 +58,17 @@ def read_wiki_file(path: str) -> WikiFile | None:
     if lines and lines[0] == "---":
         for i in range(1, len(lines)):
             if lines[i] == "---":
+                block = "\n".join(lines[1:i])
                 frontmatter: dict[str, Any] = {}
                 try:
-                    data = yaml.safe_load("\n".join(lines[1:i]))
+                    data = yaml.safe_load(block)
                     if isinstance(data, dict):
                         frontmatter = data
                 except yaml.YAMLError:
-                    pass
-                return WikiFile(frontmatter, "\n".join(lines[i + 1:]).strip())
+                    data = None
+                error = bool(block.strip()) and not isinstance(data, dict)
+                return WikiFile(frontmatter, "\n".join(lines[i + 1:]).strip(), error)
+        return WikiFile({}, text.strip(), True)
     return WikiFile({}, text.strip())
 
 

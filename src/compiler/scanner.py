@@ -1,9 +1,25 @@
 """SHA-256 기반 증분 스캐너. DB를 변경하지 않고 변경/삭제된 원본 키만 보고한다."""
 import hashlib
 import os
+import sys
 from dataclasses import dataclass
 
 from src.compiler.database import WikiDatabase
+
+# 운영체제가 만드는 메타데이터 파일(대소문자 무시). 원본으로 취급하지 않는다.
+_IGNORED_NAMES = frozenset({"thumbs.db", "desktop.ini"})
+
+
+def is_ignored_name(name: str) -> bool:
+    """원본으로 취급하지 않을 파일 이름인지 확인한다.
+
+    Args:
+        name: 경로를 뺀 파일 이름.
+
+    Returns:
+        `.`으로 시작하거나 `Thumbs.db`·`desktop.ini`(대소문자 무시)이면 True.
+    """
+    return name.startswith(".") or name.casefold() in _IGNORED_NAMES
 
 
 def calculate_sha256(filepath: str) -> str:
@@ -81,12 +97,16 @@ class IncrementalScanner:
         changed: list[str] = []
         for root, _, files in os.walk(self.raw_dir):
             for name in files:
+                if is_ignored_name(name):
+                    continue
                 path = os.path.join(root, name)
                 key = to_source_key(self.raw_dir, path)
                 present.add(key)
                 try:
                     current_hash = calculate_sha256(path)
-                except OSError:
+                except OSError as e:
+                    # 읽을 수 없는 파일은 삭제로 보지 않고(present 유지) 이번 실행에서만 건너뛴다.
+                    print(f"경고: 원본 파일을 읽을 수 없어 이번 실행에서 건너뜁니다: {key} ({e})", file=sys.stderr)
                     continue
                 if self.db.get_source_hash(key) != current_hash:
                     changed.append(key)

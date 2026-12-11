@@ -92,7 +92,8 @@ def rewrite_links(body: str, existing_titles: Iterable[str]) -> tuple[str, list[
 
     Returns:
         (고친 본문, 정식 제목 목록 - 등장 순서, 중복 제거). 정규화에 실패한
-        대상은 본문을 그대로 두고 목록에서 제외한다.
+        대상은 본문을 그대로 두고 목록에서 제외한다. 기존 제목에 없는 새 대상이
+        대소문자만 다르게 여러 번 나오면 처음 나온 표기로 통일한다.
     """
     titles = list(existing_titles)
     targets: list[str] = []
@@ -101,7 +102,7 @@ def rewrite_links(body: str, existing_titles: Iterable[str]) -> tuple[str, list[
         inner = match.group(1)
         target, sep, label = inner.partition("|")
         try:
-            canonical = resolve_title(target, titles)
+            canonical = resolve_title(target, [*titles, *targets])
         except InvalidTitleError:
             return match.group(0)
         if canonical not in targets:

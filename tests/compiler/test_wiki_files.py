@@ -44,6 +44,24 @@ def test_read_broken_frontmatter_falls_back(tmp_path):
     p.write_text("---\ntitle: [unclosed\n---\n\n# C\n", encoding="utf-8")
     f = read_wiki_file(str(p))
     assert f.frontmatter == {} and f.body == "# C"
+    assert f.frontmatter_error is True
+
+
+@pytest.mark.parametrize("text", [
+    "---\n{}\n---\n\n# E\n", "---\n---\n# E\n", "---\n\n  \n---\n# E\n", "# E\n", "---\ntitle: E\n---\n# E\n",
+])
+def test_valid_or_empty_frontmatter_is_not_an_error(tmp_path, text):
+    p = tmp_path / "E.md"
+    p.write_text(text, encoding="utf-8")
+    f = read_wiki_file(str(p))
+    assert f.frontmatter_error is False and f.body == "# E"
+
+
+@pytest.mark.parametrize("text", ["---\n- a\n- b\n---\n# F\n", "---\ntitle: F\n# F\n"])
+def test_non_mapping_or_unclosed_frontmatter_is_an_error(tmp_path, text):
+    p = tmp_path / "F.md"
+    p.write_text(text, encoding="utf-8")
+    assert read_wiki_file(str(p)).frontmatter_error is True
 
 
 def test_write_leaves_no_temp_files(tmp_path):

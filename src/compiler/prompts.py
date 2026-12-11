@@ -144,6 +144,7 @@ def build_merge_prompt(
         "문서 전체에 모순이 남아 있으면 `conflict_detected`를 true로 하고 `conflict_reason`에 사유를 적습니다. "
         "모순이 없으면 false와 빈 문자열을 씁니다.\n"
         "- `summary`는 한두 문장으로 씁니다.\n"
+        "- 현재 본문(없으면 새로 반영할 내용)이 쓰인 언어로 작성합니다.\n"
         "- 반드시 아래 JSON 스키마를 따르는 JSON 객체 하나만 출력합니다.\n\n"
         f"JSON 스키마:\n{_schema_text(MergeResult)}"
     )

@@ -35,10 +35,19 @@ def run(
         allow_delete_all: True면 DB의 모든 원본이 사라진 경우(새 파일이 있어도)에도 진행한다.
 
     Returns:
-        종료 코드. 성공 0, 실패한 원본이 있으면 1, 등록된 원본이 전부 사라져 전체 삭제 방지 장치가 작동하면 2.
+        종료 코드. 성공 0, 실패한 원본이 있거나 원본 폴더가 없으면 1,
+        등록된 원본이 전부 사라져 전체 삭제 방지 장치가 작동하면 2.
     """
+    if not os.path.isdir(raw_dir):
+        # 스캔(따라서 전체 삭제 방지 장치)보다 먼저 확인한다: 없는 폴더는 항상 잘못된 경로다.
+        print(f"오류: 원본 폴더가 없습니다: '{raw_dir}'. 아무것도 변경하지 않았습니다.", file=sys.stderr)
+        return 1
+
+    compiler = KnowledgeCompiler(raw_dir, wiki_dir, db, llm_client, settings)
     scan = IncrementalScanner(raw_dir, db).scan()
     if not scan.changed and not scan.deleted:
+        # 이전 실행이 중간에 끊겼으면 INDEX.md가 DB와 다를 수 있으므로 항상 다시 쓴다.
+        compiler.update_index_file()
         print("변경 없음: 컴파일할 원본이 없습니다.")
         return 0
 
@@ -54,7 +63,6 @@ def run(
         )
         return 2
 
-    compiler = KnowledgeCompiler(raw_dir, wiki_dir, db, llm_client, settings)
     failed: list[str] = []
     for key in scan.deleted:
         print(f"삭제 처리: {key}")
@@ -86,7 +94,8 @@ def main() -> None:
     parser.add_argument(
         "--allow-delete-all",
         action="store_true",
-        help="Allow deleting every known source when the raw directory is empty or missing",
+        help="Allow deleting every known source when none of them remain in the raw directory "
+        "(a missing raw directory is always an error)",
     )
     args = parser.parse_args()
 

@@ -50,7 +50,8 @@ class WikiDatabase:
         """재진입 가능한 트랜잭션 블록.
 
         가장 바깥 블록이 정상 종료하면 커밋하고, 어느 깊이에서든 예외가 나면
-        가장 바깥에서 롤백한 뒤 예외를 다시 올린다.
+        가장 바깥에서 롤백한 뒤 예외를 다시 올린다. 커밋 자체가 실패해도 롤백한 뒤
+        예외를 올린다(열린 채 남은 트랜잭션이 이후 커밋에 섞이지 않게).
         """
         self._depth += 1
         try:
@@ -61,7 +62,11 @@ class WikiDatabase:
             raise
         else:
             if self._depth == 1:
-                self.conn.commit()
+                try:
+                    self.conn.commit()
+                except BaseException:
+                    self.conn.rollback()
+                    raise
         finally:
             self._depth -= 1
 

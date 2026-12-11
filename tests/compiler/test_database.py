@@ -147,6 +147,32 @@ def test_nested_transaction_does_not_commit_midway(tmp_path):
     assert db.get_source_hash("a.txt") is None and db.get_document("A") is None
     db.close()
 
+class _FailingCommitConnection:
+    """commit()만 실패하고 나머지는 실제 연결에 위임하는 연결 래퍼."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def commit(self) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+
+def test_failed_commit_rolls_back(tmp_path):
+    db = WikiDatabase(str(tmp_path / "t.db"))
+    real = db.conn
+    db.conn = _FailingCommitConnection(real)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            db.upsert_source("a.txt", "h1")
+    finally:
+        db.conn = real
+    real.commit()  # 롤백되지 않았다면 여기서 실패한 쓰기가 저장된다
+    assert db.get_source_hash("a.txt") is None
+    db.close()
+
 def test_single_call_commits(tmp_path):
     path = str(tmp_path / "t.db")
     db = WikiDatabase(path); db.upsert_source("a.txt", "h1"); db.close()

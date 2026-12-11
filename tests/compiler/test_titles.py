@@ -48,6 +48,12 @@ def test_rewrite_links():
     assert targets == ["RAG", "Tool_Use"]
 
 
+def test_rewrite_links_case_variant_new_targets_resolve_to_first_spelling():
+    body, targets = rewrite_links("[[New Doc]] 와 [[new doc]] 와 [[NEW_DOC|표시]]", [])
+    assert targets == ["New_Doc"]
+    assert body == "[[New_Doc|New Doc]] 와 [[New_Doc|new doc]] 와 [[New_Doc|표시]]"
+
+
 def test_rewrite_links_leaves_matching_links_untouched():
     assert rewrite_links("[[RAG]] [[RAG|표시]]", ["RAG"]) == ("[[RAG]] [[RAG|표시]]", ["RAG"])
 

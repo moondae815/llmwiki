@@ -195,6 +195,28 @@ def test_broken_frontmatter_warns(ws, capsys):
     assert "RAG" in err and "프론트매터" in err
 
 
+@pytest.mark.parametrize("head", ["---\n{}\n---\n", "---\n---\n"])
+def test_empty_frontmatter_block_does_not_warn(ws, capsys, head):
+    rag_path = os.path.join(ws.wiki_dir, "RAG.md")
+    with open(rag_path, "w", encoding="utf-8") as f:
+        f.write(head + "\n# RAG\n\n기존 본문\n")
+    ws.write("a.txt", "원본")
+    llm = FakeLLM([plan(("RAG", "r")), merged("# RAG\n\n기존 본문\n\nr")])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert "프론트매터" not in capsys.readouterr().err
+
+
+def test_summary_whitespace_collapsed_to_one_line(ws):
+    ws.write("a.txt", "원본")
+    llm = FakeLLM([plan(("A", "a")), merged("# A\n\na", summary="  첫 줄\n둘째\t\t줄\r\n\n셋째  ")])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert ws.db.get_document("A")["summary"] == "첫 줄 둘째 줄 셋째"
+    c = ws.compiler(FakeLLM([]))
+    c.update_index_file()
+    with open(os.path.join(ws.wiki_dir, "INDEX.md"), encoding="utf-8") as f:
+        assert f.read().splitlines()[-1] == "- [[A]] : 첫 줄 둘째 줄 셋째"
+
+
 def test_non_utf8_wiki_file_fails_source(ws, capsys):
     rag_path = os.path.join(ws.wiki_dir, "RAG.md")
     with open(rag_path, "wb") as f:

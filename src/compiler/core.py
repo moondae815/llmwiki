@@ -89,18 +89,29 @@ class CompilerSettings:
         """설정 dict(`load_settings` 결과)에서 컴파일러 설정을 만든다.
 
         Args:
-            settings: 설정 dict. 없는 키는 기본값을 쓴다.
+            settings: 설정 dict. 없는 키나 값이 비어 있는(None) 키는 기본값을 쓴다.
 
         Returns:
             CompilerSettings.
+
+        Raises:
+            ValueError: 값을 정수로 바꿀 수 없을 때(메시지에 키 이름 포함).
         """
         default = cls()
+
+        def _int(key: str, fallback: int) -> int:
+            value = settings.get(key)
+            if value is None:
+                return fallback
+            try:
+                return int(value)
+            except (TypeError, ValueError) as e:
+                raise ValueError(f"설정 '{key}'의 값은 정수여야 합니다: {value!r}") from e
+
         return cls(
-            max_input_chars=int(settings.get("max_input_chars", default.max_input_chars)),
-            max_documents_per_source=int(
-                settings.get("max_documents_per_source", default.max_documents_per_source)
-            ),
-            max_retries=int(settings.get("max_retries", default.max_retries)),
+            max_input_chars=_int("max_input_chars", default.max_input_chars),
+            max_documents_per_source=_int("max_documents_per_source", default.max_documents_per_source),
+            max_retries=_int("max_retries", default.max_retries),
         )
 
 
@@ -454,7 +465,7 @@ class KnowledgeCompiler:
         """
         fingerprint = file_fingerprint(path)
         wiki_file = read_wiki_file(path)
-        if wiki_file is not None and not wiki_file.frontmatter and self._has_frontmatter_marker(path):
+        if wiki_file is not None and wiki_file.frontmatter_error:
             print(
                 f"경고: '{title}' 문서의 프론트매터를 해석할 수 없어 사용자 키가 유실될 수 있습니다: {path}",
                 file=sys.stderr,
@@ -465,12 +476,6 @@ class KnowledgeCompiler:
     def _is_empty_body(body: str) -> bool:
         """`#`으로 시작하는 줄과 빈 줄을 빼면 남는 내용이 없는지 확인한다."""
         return all(not line.strip() or line.strip().startswith("#") for line in body.splitlines())
-
-    @staticmethod
-    def _has_frontmatter_marker(path: str) -> bool:
-        """파일 첫 줄이 프론트매터 구분자(`---`)인지 확인한다."""
-        with open(path, "r", encoding="utf-8-sig") as f:
-            return f.readline().rstrip("\r\n") == "---"
 
     def _merge(self, task: _DocTask) -> _MergedDoc:
         """병합 호출로 문서 하나의 새 본문을 만든다."""
@@ -690,5 +695,12 @@ class KnowledgeCompiler:
 
     @staticmethod
     def _summary(result: MergeResult) -> str:
-        """요약을 앞뒤 공백 제거 후 최대 길이로 자른다."""
-        return result.summary.strip()[:SUMMARY_MAX_CHARS]
+        """요약의 공백류(줄바꿈 포함)를 공백 하나로 합쳐 한 줄로 만든 뒤 최대 길이로 자른다.
+
+        Args:
+            result: 병합 응답.
+
+        Returns:
+            한 줄짜리 요약(최대 `SUMMARY_MAX_CHARS`자).
+        """
+        return " ".join(result.summary.split())[:SUMMARY_MAX_CHARS]

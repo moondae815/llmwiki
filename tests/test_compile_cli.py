@@ -1,6 +1,8 @@
 """compile.py CLI: 실행 순서, INDEX 1회 생성, 전체 삭제 방지 테스트."""
 import os
 
+import pytest
+
 from compile import run
 from conftest import FakeLLM, merged, plan
 from src.compiler.core import CompilerSettings
@@ -61,10 +63,41 @@ def test_run_refuses_to_delete_everything(ws, tmp_path, capsys):
     assert run(str(empty), ws.wiki_dir, ws.db, llm, CompilerSettings()) == 2
     assert "--allow-delete-all" in capsys.readouterr().err
     assert ws.db.list_source_paths() == ["a.txt", "b.txt"] and os.path.exists(os.path.join(ws.wiki_dir, "A.md"))
-    assert run(str(tmp_path / "does_not_exist"), ws.wiki_dir, ws.db, llm, CompilerSettings()) == 2
+    # 없는 폴더는 전체 삭제 방지 장치보다 먼저 오류(1)로 중단된다
+    assert run(str(tmp_path / "does_not_exist"), ws.wiki_dir, ws.db, llm, CompilerSettings()) == 1
     assert run(str(empty), ws.wiki_dir, ws.db, llm, CompilerSettings(), allow_delete_all=True) == 0
     assert ws.db.list_source_paths() == []
     assert not os.path.exists(os.path.join(ws.wiki_dir, "A.md"))
+
+
+@pytest.mark.parametrize("allow_delete_all", [False, True])
+def test_missing_raw_dir_is_an_error(ws, tmp_path, capsys, allow_delete_all):
+    _compile_ab(ws)
+    paths = [os.path.join(ws.wiki_dir, name) for name in ("A.md", "B.md", "INDEX.md")]
+    before = [open(p, "rb").read() for p in paths]
+    missing = str(tmp_path / "no_such_dir")
+    capsys.readouterr()
+    llm = FakeLLM([])
+    assert run(missing, ws.wiki_dir, ws.db, llm, CompilerSettings(), allow_delete_all) == 1
+    err = capsys.readouterr().err
+    assert missing in err and "없습니다" in err
+    assert ws.db.list_source_paths() == ["a.txt", "b.txt"] and llm.calls == []
+    assert [open(p, "rb").read() for p in paths] == before
+
+
+def test_raw_path_that_is_a_file_is_an_error(ws, tmp_path):
+    not_dir = tmp_path / "file.txt"
+    not_dir.write_text("x", encoding="utf-8")
+    assert run(str(not_dir), ws.wiki_dir, ws.db, FakeLLM([]), CompilerSettings()) == 1
+
+
+def test_no_changes_still_rewrites_index(ws):
+    _compile_ab(ws)
+    index_path = os.path.join(ws.wiki_dir, "INDEX.md")
+    with open(index_path, "w", encoding="utf-8") as f:
+        f.write("stale\n")
+    assert run(ws.raw_dir, ws.wiki_dir, ws.db, FakeLLM([]), CompilerSettings()) == 0
+    assert "- [[A]] : 요약" in _index(ws) and "stale" not in _index(ws)
 
 
 def test_partial_deletion_is_allowed(ws):
