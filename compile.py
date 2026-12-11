@@ -1,77 +1,117 @@
 #!/usr/bin/env python3
+"""원본 문서를 LLM 지식 위키로 컴파일하는 CLI."""
+import argparse
 import os
 import sys
-import argparse
 
 # Add project root to sys.path to run from any directory
 project_root = os.path.dirname(os.path.abspath(__file__))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from src.compiler.database import WikiDatabase
-from src.compiler.core import IncrementalScanner, KnowledgeCompiler
+from src.compiler.core import CompilerSettings, JsonLLM, KnowledgeCompiler
+from src.compiler.database import SchemaVersionError, WikiDatabase
 from src.compiler.llm_client import LLMClient
+from src.compiler.scanner import IncrementalScanner
+from src.compiler.settings import load_settings
 
-def main():
+
+def run(
+    raw_dir: str,
+    wiki_dir: str,
+    db: WikiDatabase,
+    llm_client: JsonLLM,
+    settings: CompilerSettings,
+    allow_delete_all: bool = False,
+) -> int:
+    """스캔 → 삭제 처리 → 변경 처리 → INDEX 생성 순서로 컴파일을 한 번 실행한다.
+
+    Args:
+        raw_dir: 원본 폴더 경로.
+        wiki_dir: 위키 마크다운 출력 폴더 경로.
+        db: 이미 열린 위키 데이터베이스(닫지 않는다).
+        llm_client: JSON 응답을 돌려주는 LLM 클라이언트.
+        settings: 컴파일러 설정.
+        allow_delete_all: True면 DB의 모든 원본이 사라진 경우에도 삭제를 진행한다.
+
+    Returns:
+        종료 코드. 성공 0, 실패한 원본이 있으면 1, 전체 삭제 방지 장치가 작동하면 2.
+    """
+    scan = IncrementalScanner(raw_dir, db).scan()
+    if not scan.changed and not scan.deleted:
+        print("변경 없음: 컴파일할 원본이 없습니다.")
+        return 0
+
+    known = db.list_source_paths()
+    if not allow_delete_all and not scan.changed and known and set(scan.deleted) == set(known):
+        print(
+            f"오류: 원본 폴더 '{raw_dir}'에서 등록된 원본 {len(known)}개가 모두 사라졌습니다. "
+            "경로가 잘못되었을 수 있어 아무것도 삭제하지 않았습니다. "
+            "정말 모두 삭제하려면 --allow-delete-all 옵션을 사용하세요.",
+            file=sys.stderr,
+        )
+        return 2
+
+    compiler = KnowledgeCompiler(raw_dir, wiki_dir, db, llm_client, settings)
+    failed: list[str] = []
+    for key in scan.deleted:
+        print(f"삭제 처리: {key}")
+        if not compiler.remove_source(key):
+            failed.append(key)
+    for key in scan.changed:
+        print(f"컴파일: {key}")
+        if not compiler.compile_source(key):
+            failed.append(key)
+
+    compiler.update_index_file()
+    print(f"완료: 삭제 {len(scan.deleted)}개, 변경·신규 {len(scan.changed)}개 처리, 실패 {len(failed)}개")
+
+    if failed:
+        print("\n=== 처리에 실패한 원본 (다음 실행에서 다시 시도됩니다) ===", file=sys.stderr)
+        for key in failed:
+            print(f"- {key}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main() -> None:
+    """인자를 해석해 설정·DB·LLM 클라이언트를 준비하고 `run`의 종료 코드로 종료한다."""
     parser = argparse.ArgumentParser(description="Compile raw sources into LLM Knowledge Wiki")
     parser.add_argument("--raw-dir", default="raw_sources", help="Directory containing raw markdown sources")
     parser.add_argument("--wiki-dir", default="wiki", help="Directory where compiled wiki markdown is saved")
     parser.add_argument("--db-path", default="db/llm_wiki.db", help="Path to SQLite wiki database")
     parser.add_argument("--config", default="config/settings.yaml", help="Path to LLM settings yaml file")
-    
+    parser.add_argument(
+        "--allow-delete-all",
+        action="store_true",
+        help="Allow deleting every known source when the raw directory is empty or missing",
+    )
     args = parser.parse_args()
-    
-    # Ensure directories exist
-    os.makedirs(args.raw_dir, exist_ok=True)
+
+    # raw_dir는 만들지 않는다: 잘못된 경로가 빈 폴더로 생성되면 전체 삭제 방지 장치가 무력해진다.
     os.makedirs(args.wiki_dir, exist_ok=True)
     os.makedirs(os.path.dirname(args.db_path) or ".", exist_ok=True)
-    
-    # Initialize DB
-    db = WikiDatabase(args.db_path)
-    
+
     try:
-        # Scan for changes
-        scanner = IncrementalScanner(args.raw_dir, db)
-        changed_files = scanner.scan()
-        
-        if not changed_files:
-            print("No changed or new raw files found.")
-            return
-            
-        print(f"Found {len(changed_files)} changed/new files: {changed_files}")
-        
-        # Initialize LLM Client and Compiler
-        llm_client = LLMClient(config_path=args.config)
-        compiler = KnowledgeCompiler(
-            raw_dir=args.raw_dir,
-            wiki_dir=args.wiki_dir,
-            db=db,
-            llm_client=llm_client
+        settings = CompilerSettings.from_dict(load_settings(args.config))
+    except ValueError as e:
+        print(f"설정 오류: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        db = WikiDatabase(args.db_path)
+    except SchemaVersionError as e:
+        print(f"데이터베이스 오류: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        code = run(
+            args.raw_dir, args.wiki_dir, db, LLMClient(config_path=args.config), settings, args.allow_delete_all
         )
-        
-        # Compile files
-        failed_files = []
-        for filepath in changed_files:
-            print(f"Compiling: {filepath}")
-            try:
-                success = compiler.compile_file(filepath)
-                if success:
-                    print(f"Successfully compiled: {filepath}")
-                else:
-                    print(f"Failed to compile: {filepath}", file=sys.stderr)
-                    failed_files.append((filepath, "Compilation returned False"))
-            except Exception as e:
-                print(f"Failed to compile {filepath}: {e}", file=sys.stderr)
-                failed_files.append((filepath, str(e)))
-                
-        if failed_files:
-            print("\n=== Compilation Failures Summary ===", file=sys.stderr)
-            for fp, err in failed_files:
-                print(f"- {fp}: {err}", file=sys.stderr)
-            sys.exit(1)
-            
     finally:
         db.close()
+    sys.exit(code)
+
 
 if __name__ == "__main__":
     main()
