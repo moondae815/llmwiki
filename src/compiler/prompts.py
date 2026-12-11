@@ -1,0 +1,159 @@
+"""위키 컴파일용 응답 규격(Pydantic)과 프롬프트 빌더."""
+import json
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+
+PLAN_SCHEMA_NAME = "wiki_plan"
+MERGE_SCHEMA_NAME = "wiki_merge"
+
+
+class PlannedDocument(BaseModel):
+    """계획 단계에서 LLM이 제안하는 문서 하나.
+
+    Attributes:
+        title: 문서 제목(공백 대신 `_`).
+        content: 해당 주제에 대해 원본에서 옮긴 사실들.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str
+    content: str
+
+
+class PlanResult(BaseModel):
+    """계획 단계의 응답 규격.
+
+    Attributes:
+        documents: 원본이 기여할 문서 목록(반영할 지식이 없으면 빈 목록).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    documents: list[PlannedDocument]
+
+
+class MergeResult(BaseModel):
+    """병합 단계의 응답 규격.
+
+    Attributes:
+        body: `# 제목`으로 시작하는 문서 전체(프론트매터 제외). 비면 문서가 비었다는 뜻.
+        summary: 한두 문장 요약.
+        conflict_detected: 문서 전체에 모순이 남아 있는지 여부.
+        conflict_reason: 모순 사유(없으면 빈 문자열).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    body: str
+    summary: str
+    conflict_detected: bool
+    conflict_reason: str
+
+
+def _schema_text(model: type[BaseModel]) -> str:
+    """모델의 JSON 스키마를 프롬프트에 넣을 문자열로 만든다.
+
+    Args:
+        model: Pydantic 모델 클래스.
+
+    Returns:
+        들여쓰기된 JSON 스키마 문자열.
+    """
+    return json.dumps(model.model_json_schema(), ensure_ascii=False, indent=2)
+
+
+def build_plan_prompt(
+    source_text: str,
+    catalog: list[dict[str, Any]],
+    previous_titles: list[str],
+    max_documents: int,
+) -> tuple[str, str]:
+    """계획 단계의 (system, user) 프롬프트를 만든다.
+
+    Args:
+        source_text: 원본 텍스트.
+        catalog: 기존 문서 목록(title, summary, is_placeholder 키).
+        previous_titles: 이 원본이 이전에 기여했던 문서 제목들.
+        max_documents: 한 원본에서 만들 수 있는 최대 문서 수.
+
+    Returns:
+        (system, user) 문자열 튜플. system 끝에 JSON 스키마를 포함한다.
+    """
+    system = (
+        "당신은 위키 편집자입니다. 주어진 원본의 지식을 주제별 위키 문서로 나눕니다.\n"
+        "규칙:\n"
+        "- 원본의 지식을 주제별 문서로 나누고, 각 문서의 `content`에는 해당 주제의 사실을 빠짐없이 옮깁니다.\n"
+        "- 카탈로그에 같은 주제의 문서가 있으면 그 제목을 정확히 그대로 사용합니다. "
+        "'미작성'으로 표시된 제목도 마찬가지입니다.\n"
+        "- 이 원본이 이전에 기여한 문서 제목이 주어지면, 같은 주제일 때 그 제목을 그대로 사용합니다.\n"
+        f"- 문서는 최대 {max_documents}개까지만 만듭니다.\n"
+        "- 반영할 지식이 없으면 `documents`를 빈 목록으로 응답합니다.\n"
+        "- 제목에는 공백 대신 `_`를 사용합니다.\n"
+        "- 원본이 쓰인 언어로 작성합니다.\n"
+        "- 반드시 아래 JSON 스키마를 따르는 JSON 객체 하나만 출력합니다.\n\n"
+        f"JSON 스키마:\n{_schema_text(PlanResult)}"
+    )
+    lines: list[str] = []
+    for item in catalog:
+        title = item.get("title", "")
+        if item.get("is_placeholder"):
+            lines.append(f"- {title} (미작성)")
+        else:
+            summary = item.get("summary")
+            lines.append(f"- {title}: {summary}" if summary else f"- {title}")
+    catalog_text = "\n".join(lines) if lines else "(없음)"
+    previous_text = "\n".join(f"- {t}" for t in previous_titles) if previous_titles else "(없음)"
+    user = (
+        f"## 기존 문서 카탈로그\n{catalog_text}\n\n"
+        f"## 이 원본이 이전에 기여한 문서 제목\n{previous_text}\n\n"
+        f"## 원본\n{source_text}"
+    )
+    return system, user
+
+
+def build_merge_prompt(
+    title: str,
+    current_body: str | None,
+    retract: str | None,
+    add: str | None,
+    current_conflict_reason: str | None,
+) -> tuple[str, str]:
+    """병합 단계의 (system, user) 프롬프트를 만든다.
+
+    Args:
+        title: 문서 제목.
+        current_body: 현재 문서 본문(없으면 None).
+        retract: 걷어낼 내용(없으면 None).
+        add: 새로 반영할 내용(없으면 None).
+        current_conflict_reason: 현재 기록된 모순 사유(없으면 None).
+
+    Returns:
+        (system, user) 문자열 튜플. 주어지지 않은 섹션은 user에 나타나지 않는다.
+    """
+    system = (
+        "당신은 위키 편집자입니다. 한 문서의 현재 본문에 변경 사항을 반영해 문서 전체를 다시 씁니다.\n"
+        "규칙:\n"
+        "- `body`는 `# 제목`으로 시작하는 문서 전체이며, 프론트매터는 넣지 않습니다.\n"
+        "- 현재 본문의 내용을 잃지 않습니다.\n"
+        "- '걷어낼 내용'이 주어지면, 그 내용에만 근거한 서술을 문서에서 제거합니다.\n"
+        "- 걷어낸 뒤 제목 외에 남는 내용이 없으면 `body`를 빈 문자열로 응답합니다.\n"
+        "- 다른 문서를 언급할 때는 `[[제목]]` 형식을 사용합니다.\n"
+        "- 서로 모순되는 주장은 지우지 말고 둘 다 남깁니다. "
+        "문서 전체에 모순이 남아 있으면 `conflict_detected`를 true로 하고 `conflict_reason`에 사유를 적습니다. "
+        "모순이 없으면 false와 빈 문자열을 씁니다.\n"
+        "- `summary`는 한두 문장으로 씁니다.\n"
+        "- 반드시 아래 JSON 스키마를 따르는 JSON 객체 하나만 출력합니다.\n\n"
+        f"JSON 스키마:\n{_schema_text(MergeResult)}"
+    )
+    parts = [f"## 문서 제목\n{title}"]
+    if current_body:
+        parts.append(f"## 현재 본문\n{current_body}")
+    if current_conflict_reason:
+        parts.append(f"## 현재 기록된 모순 사유\n{current_conflict_reason}")
+    if retract:
+        parts.append(f"## 걷어낼 내용\n{retract}")
+    if add:
+        parts.append(f"## 새로 반영할 내용\n{add}")
+    return system, "\n\n".join(parts)
