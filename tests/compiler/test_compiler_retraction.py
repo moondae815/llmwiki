@@ -132,14 +132,39 @@ def test_user_edited_document_survives_with_user_content(ws):    # 시나리오 
 
 
 @pytest.mark.parametrize("response", [merged(""), merged("# RAG\n\n")])
-def test_user_edited_but_nothing_left_is_deleted(ws, response):  # 시나리오 4, 빈 본문
+def test_user_edited_but_nothing_left_is_kept_untracked(ws, response, capsys):  # 시나리오 4, 빈 본문
+    # 명세 5.4절 개정: 직접 고친 문서는 모델의 판단으로 지우지 않는다. 파일은 그대로, DB 기록만 제거.
     _sole_rag(ws)
     rag_path = _path(ws, "RAG")
     _edit_body(rag_path, "\n\n오타 수정")
+    with open(rag_path, "rb") as f:
+        before = f.read()
     llm = FakeLLM([response])
     c = ws.compiler(llm)
-    assert c.remove_source("a.txt") is True and not os.path.exists(rag_path)
+    capsys.readouterr()
+    assert c.remove_source("a.txt") is True
+    with open(rag_path, "rb") as f:
+        assert f.read() == before
     assert llm.count("wiki_merge") == 1 and ws.db.get_document("RAG") is None
+    assert ws.db.get_source_id("a.txt") is None
+    err = capsys.readouterr().err
+    assert "RAG" in err and rag_path in err and "추적하지 않습니다" in err
+
+
+def test_user_edited_linked_document_with_nothing_left_becomes_placeholder_file_kept(ws, capsys):
+    _sole_rag(ws)
+    _compile(ws, "b.txt", "b 원본", [plan(("Other", "o")), merged("# Other\n\n[[RAG]] 참고")])
+    rag_path = _path(ws, "RAG")
+    _edit_body(rag_path, "\n\n오타 수정")
+    with open(rag_path, "rb") as f:
+        before = f.read()
+    assert ws.compiler(FakeLLM([merged("")])).remove_source("a.txt") is True
+    with open(rag_path, "rb") as f:
+        assert f.read() == before
+    d = ws.db.get_document("RAG")
+    assert d["is_placeholder"] == 1 and ws.db.count_contributors(d["id"]) == 0
+    assert ws.db.get_source_id("a.txt") is None
+    assert "추적하지 않습니다" in capsys.readouterr().err
 
 
 def test_linked_document_becomes_placeholder(ws):                # 시나리오 5

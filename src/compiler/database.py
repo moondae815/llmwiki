@@ -296,6 +296,27 @@ class WikiDatabase:
         ).fetchall()
         return {r["title"]: r["content"] for r in rows}
 
+    def list_other_contributions(self, document_id: int, exclude_source: str) -> list[str]:
+        """한 원본을 뺀 나머지 원본들이 문서에 기여한 내용을 원본 경로순으로 반환한다.
+
+        Args:
+            document_id: 문서 id.
+            exclude_source: 제외할 원본 경로(raw_dir 기준 키).
+
+        Returns:
+            다른 원본들의 기여분 텍스트 목록(없으면 빈 목록).
+        """
+        rows = self.conn.execute(
+            """
+            SELECT c.content AS content
+            FROM contributions c JOIN sources s ON s.id = c.source_id
+            WHERE c.document_id = ? AND s.filepath != ?
+            ORDER BY s.filepath
+            """,
+            (document_id, exclude_source),
+        ).fetchall()
+        return [r["content"] for r in rows]
+
     def count_contributors(self, document_id: int) -> int:
         """문서에 기여한 원본 수를 반환한다."""
         row = self.conn.execute(

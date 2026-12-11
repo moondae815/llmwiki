@@ -163,6 +163,16 @@ def test_contributions_roundtrip_and_cascade(temp_db):
     temp_db.delete_source("a.txt")
     assert temp_db.count_contributors(d1) == 0
 
+def test_list_other_contributions(temp_db):
+    sa = temp_db.upsert_source("a.txt", "h"); sb = temp_db.upsert_source("b.txt", "h")
+    sc = temp_db.upsert_source("c.txt", "h")
+    d = temp_db.upsert_document("A", "A.md", "c", 0); e = temp_db.upsert_document("E", "E.md", "c", 0)
+    temp_db.set_contribution(sa, d, "aa"); temp_db.set_contribution(sc, d, "cc"); temp_db.set_contribution(sb, d, "bb")
+    temp_db.set_contribution(sb, e, "other doc")
+    assert temp_db.list_other_contributions(d, "a.txt") == ["bb", "cc"]
+    assert temp_db.list_other_contributions(d, "never.txt") == ["aa", "bb", "cc"]
+    assert temp_db.list_other_contributions(e, "b.txt") == []
+
 def test_placeholder_helpers(temp_db):
     a = temp_db.upsert_document("A", "A.md", "c", 0)
     p = temp_db.upsert_document("P", "P.md", "", 0, is_placeholder=1)

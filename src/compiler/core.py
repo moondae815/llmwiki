@@ -30,9 +30,44 @@ from src.compiler.wiki_files import (
 
 SUMMARY_MAX_CHARS = 200
 APPEND_MIN_LENGTH_RATIO = 0.5
+# 다른 기여 원본이 있는 문서의 개정·철회 결과가 지켜야 할 최소 길이(다른 원본 기여분 길이 합 대비).
+SHARED_MIN_LENGTH_RATIO = 0.3
+# 파일이 없을 때의 지문 값(SHA-256 16진수와 겹치지 않는다).
+MISSING_FINGERPRINT = "missing"
 
 _M = TypeVar("_M", bound=BaseModel)
 _T = TypeVar("_T")
+
+
+def normalize_newlines(text: str) -> str:
+    """줄바꿈 `\\r\\n`과 단독 `\\r`을 `\\n`으로 바꾼다.
+
+    Args:
+        text: 원본 텍스트 또는 병합 본문.
+
+    Returns:
+        줄바꿈이 `\\n`으로 통일된 텍스트.
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def file_fingerprint(path: str) -> str:
+    """파일의 현재 상태를 나타내는 지문(원시 바이트의 SHA-256)을 계산한다.
+
+    Args:
+        path: 파일 경로.
+
+    Returns:
+        SHA-256 16진수 문자열. 파일이 없으면 `MISSING_FINGERPRINT`.
+
+    Raises:
+        OSError: 파일은 있지만 읽을 수 없을 때.
+    """
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except FileNotFoundError:
+        return MISSING_FINGERPRINT
 
 
 @dataclass(frozen=True)
@@ -109,7 +144,13 @@ class DocOp(Enum):
 
 @dataclass
 class _DocTask:
-    """병합 전에 결정된 문서 하나의 작업."""
+    """병합 전에 결정된 문서 하나의 작업.
+
+    Attributes:
+        fingerprint: 작업을 결정할 때 읽은 위키 파일의 지문(`file_fingerprint`). 반영 직전에 다시 비교한다.
+        other_chars: 이 원본을 뺀 다른 기여 원본들의 저장된 기여분 길이 합.
+        keep_file: True면 DB 기록만 지우고 파일은 그대로 둔다(직접 고친 문서의 빈 철회 결과).
+    """
 
     title: str
     op: DocOp
@@ -121,6 +162,9 @@ class _DocTask:
     retract: str | None = None
     others: list[str] = field(default_factory=list)
     edited: bool = False
+    fingerprint: str = MISSING_FINGERPRINT
+    other_chars: int = 0
+    keep_file: bool = False
 
 
 @dataclass
@@ -231,7 +275,7 @@ class KnowledgeCompiler:
 
         병합 순서: 계획 문서(계획 순서) → OLD에만 있는 문서(제목순).
         """
-        tasks = [self._decide(title, content, old.get(title)) for title, content in planned]
+        tasks = [self._decide(source_key, title, content, old.get(title)) for title, content in planned]
         new_titles = {title for title, _ in planned}
         tasks += [self._decide_old_only(source_key, title, old[title])
                   for title in sorted(old) if title not in new_titles]
@@ -243,13 +287,23 @@ class KnowledgeCompiler:
                 continue
             m = self._merge(task)
             if task.op is DocOp.RETRACT and self._is_empty_body(m.result.body):
+                # 다른 기여 원본이 없는 철회는 사용자가 직접 고친 문서뿐이다(명세 5.4절 개정):
+                # 모델의 판단으로 사용자 글을 지우지 않도록 파일은 남기고 DB 기록만 지운다.
+                task.keep_file = not task.others
                 deletions.append(task)
             else:
                 merged.append(m)
         requeue = sorted({p for task in deletions for p in task.others})
         self._apply(source_key, source_hash, merged, deletions, requeue)
         for task in deletions:
-            if task.others:
+            if task.keep_file:
+                print(
+                    f"경고 ({source_key}): 사용자가 직접 고친 문서 '{task.title}'에서 이 원본의 내용을 걷어내자 "
+                    f"남는 내용이 없지만, 파일은 지우지 않고 그대로 두었습니다. "
+                    f"이 파일은 이제 컴파일러가 추적하지 않습니다: {task.path}",
+                    file=sys.stderr,
+                )
+            elif task.others:
                 print(
                     f"경고 ({source_key}): 공유 문서 '{task.title}'의 철회 결과가 비어 문서를 삭제했습니다. "
                     f"다음 원본은 다음 실행에서 다시 컴파일됩니다: {', '.join(task.others)}",
@@ -257,7 +311,10 @@ class KnowledgeCompiler:
                 )
 
     def _read_source(self, source_key: str) -> tuple[str, str]:
-        """원본을 읽어 (텍스트, SHA-256 해시)를 반환한다. 해시는 읽은 바이트로 계산한다."""
+        """원본을 읽어 (텍스트, SHA-256 해시)를 반환한다.
+
+        해시는 읽은 바이트로 계산하고, 텍스트는 줄바꿈을 `\\n`으로 정규화한다.
+        """
         path = os.path.join(self.raw_dir, *source_key.split("/"))
         with open(path, "rb") as f:
             data = f.read()
@@ -265,7 +322,7 @@ class KnowledgeCompiler:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError as e:
             raise SourceCompileError(f"원본이 UTF-8 형식이 아닙니다: {e}") from e
-        return text, hashlib.sha256(data).hexdigest()
+        return normalize_newlines(text), hashlib.sha256(data).hexdigest()
 
     def _plan(self, source_key: str, text: str, old: dict[str, str]) -> list[tuple[str, str]]:
         """계획 호출로 (정식 제목, 내용) 목록을 얻고 문서 수 한도를 적용한다.
@@ -301,56 +358,108 @@ class KnowledgeCompiler:
             contents.setdefault(title, []).append(doc.content)
         return [(title, "\n\n".join(parts)) for title, parts in contents.items()]
 
-    def _decide(self, title: str, content: str, retract: str | None = None) -> _DocTask:
+    def _decide(
+        self, source_key: str, title: str, content: str, retract: str | None = None
+    ) -> _DocTask:
         """계획에 나온 문서 하나의 작업 종류와 병합 입력(현재 본문 등)을 정한다.
 
-        `retract`(이 원본의 이전 기여분)가 있으면 개정, 아니면 생성/추가다.
+        `retract`(이 원본의 이전 기여분)가 있으면 개정, 아니면 생성/추가다. 본문이 비어 있는
+        위키 파일은 없는 파일처럼 보고 DB `content`에서 출발한다(프론트매터는 보존).
+
+        Args:
+            source_key: 처리 중인 원본 키.
+            title: 정식 제목.
+            content: 이 원본이 그 문서에 새로 반영할 내용.
+            retract: 이 원본의 이전 기여분(없으면 None).
+
+        Returns:
+            파일 지문과 다른 원본 기여분 길이를 담은 작업.
         """
         path = wiki_path(self.wiki_dir, title)
-        wiki_file = self._read_existing(title, path)
+        wiki_file, fingerprint = self._read_existing(title, path)
+        frontmatter = wiki_file.frontmatter if wiki_file is not None else {}
         row = self.db.get_document(title)
         conflict_reason = row["conflict_reason"] if row else None
+        other_chars = self._other_chars(row, source_key)
         op = DocOp.REVISE if retract is not None else DocOp.APPEND
-        if wiki_file is not None:
-            return _DocTask(title, op, path, content, wiki_file.body,
-                            conflict_reason, wiki_file.frontmatter, retract)
+        if wiki_file is not None and wiki_file.body.strip():
+            return _DocTask(title, op, path, content, wiki_file.body, conflict_reason, frontmatter,
+                            retract, fingerprint=fingerprint, other_chars=other_chars)
         if row is not None and not row["is_placeholder"]:
             return _DocTask(title, op, path, content, row["content"] or "", conflict_reason,
-                            retract=retract)
-        return _DocTask(title, DocOp.CREATE, path, content, None, None)
+                            frontmatter, retract, fingerprint=fingerprint, other_chars=other_chars)
+        return _DocTask(title, DocOp.CREATE, path, content, None, None, frontmatter,
+                        fingerprint=fingerprint)
 
     def _decide_old_only(self, source_key: str, title: str, retract: str) -> _DocTask:
         """이 원본이 이전에만 기여한 문서의 작업(철회 또는 삭제)을 정한다(명세 5.2절 표, 5.4절).
 
         다른 기여 원본이 있으면 철회. 유일한 기여 원본이면 디스크 본문과 DB `content`를
-        strip 후 비교해 같거나 파일이 없으면 삭제, 다르면(사용자가 고침) 철회한다.
+        strip 후 비교해 같거나 파일이 없으면(본문이 빈 파일 포함) 삭제, 다르면(사용자가 고침) 철회한다.
         철회 작업에는 다른 기여 원본 목록(`others`)과 사용자 수정 여부(`edited`)를 담는다.
+
+        Args:
+            source_key: 처리 중인(또는 삭제된) 원본 키.
+            title: 문서 제목.
+            retract: 이 원본의 이전 기여분.
+
+        Returns:
+            DELETE 또는 RETRACT 작업.
+
+        Raises:
+            SourceCompileError: 기여분이 가리키는 문서 행이 없을 때.
         """
         path = wiki_path(self.wiki_dir, title)
         row = self.db.get_document(title)
         if row is None:
             raise SourceCompileError(f"기여분이 가리키는 문서 '{title}'이(가) DB에 없습니다.")
-        wiki_file = self._read_existing(title, path)
+        wiki_file, fingerprint = self._read_existing(title, path)
+        frontmatter = wiki_file.frontmatter if wiki_file is not None else {}
+        disk_body = wiki_file.body if wiki_file is not None and wiki_file.body.strip() else None
         db_body = row["content"] or ""
-        edited = wiki_file is not None and wiki_file.body.strip() != db_body.strip()
+        edited = disk_body is not None and disk_body.strip() != db_body.strip()
         others = [p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
         if not others and not edited:
-            return _DocTask(title, DocOp.DELETE, path, None, None, None)
-        if wiki_file is not None:
-            return _DocTask(title, DocOp.RETRACT, path, None, wiki_file.body,
-                            row["conflict_reason"], wiki_file.frontmatter, retract, others, edited)
-        return _DocTask(title, DocOp.RETRACT, path, None, db_body, row["conflict_reason"],
-                        retract=retract, others=others, edited=edited)
+            return _DocTask(title, DocOp.DELETE, path, None, None, None, fingerprint=fingerprint)
+        return _DocTask(title, DocOp.RETRACT, path, None,
+                        disk_body if disk_body is not None else db_body, row["conflict_reason"],
+                        frontmatter, retract, others, edited, fingerprint=fingerprint,
+                        other_chars=self._other_chars(row, source_key))
 
-    def _read_existing(self, title: str, path: str) -> WikiFile | None:
-        """위키 파일을 읽고, 프론트매터를 해석할 수 없으면 경고한다. 파일이 없으면 None."""
+    def _other_chars(self, row: dict[str, Any] | None, source_key: str) -> int:
+        """문서에 대한 다른 원본들의 저장된 기여분 길이 합을 구한다.
+
+        Args:
+            row: 문서 행(없으면 None).
+            source_key: 제외할 원본 키.
+
+        Returns:
+            길이 합. 문서 행이 없으면 0.
+        """
+        if row is None:
+            return 0
+        return sum(len(c) for c in self.db.list_other_contributions(row["id"], source_key))
+
+    def _read_existing(self, title: str, path: str) -> tuple[WikiFile | None, str]:
+        """위키 파일의 지문을 구한 뒤 파일을 읽고, 프론트매터를 해석할 수 없으면 경고한다.
+
+        지문을 먼저 구하므로, 그 사이에 파일이 바뀌면 반영 직전 비교에서 반드시 불일치가 난다.
+
+        Args:
+            title: 문서 제목(경고용).
+            path: 위키 파일 경로.
+
+        Returns:
+            (WikiFile 또는 파일이 없으면 None, 읽기 시점의 지문).
+        """
+        fingerprint = file_fingerprint(path)
         wiki_file = read_wiki_file(path)
         if wiki_file is not None and not wiki_file.frontmatter and self._has_frontmatter_marker(path):
             print(
                 f"경고: '{title}' 문서의 프론트매터를 해석할 수 없어 사용자 키가 유실될 수 있습니다: {path}",
                 file=sys.stderr,
             )
-        return wiki_file
+        return wiki_file, fingerprint
 
     @staticmethod
     def _is_empty_body(body: str) -> bool:
@@ -376,23 +485,46 @@ class KnowledgeCompiler:
 
     @staticmethod
     def _check_merge(task: _DocTask, result: MergeResult) -> MergeResult:
-        """병합 응답의 추가 검증(빈 본문, 추가 작업의 내용 유실).
+        """병합 응답의 줄바꿈을 정규화하고 추가 검증을 한다(명세 5.3절).
 
-        철회에서는 빈 본문이 유효하다. 단, 다른 기여 원본이 남은 문서를 사용자가 직접 고쳤다면
-        빈 결과(제목·빈 줄뿐)는 잘못된 응답이다(명세 5.4절 개정).
+        - 생성·추가·개정: 제목 줄 외에 내용이 없는 본문은 잘못된 응답이다.
+        - 철회: 빈 본문이 유효하다. 단, 다른 기여 원본이 남은 문서를 사용자가 직접 고쳤다면
+          빈 결과는 잘못된 응답이다(명세 5.4절 개정).
+        - 추가: 결과가 기존 본문 길이의 `APPEND_MIN_LENGTH_RATIO` 미만이면 잘못된 응답이다.
+        - 개정·철회: 다른 기여 원본이 있으면 결과가 그 기여분 길이 합의
+          `SHARED_MIN_LENGTH_RATIO` 미만일 때 잘못된 응답이다.
+
+        Args:
+            task: 병합 작업.
+            result: 검증할 병합 응답.
+
+        Returns:
+            본문 줄바꿈을 `\\n`으로 정규화한 병합 응답.
+
+        Raises:
+            _InvalidResponse: 검증에 실패했을 때(재시도 대상).
         """
-        if (task.op is DocOp.RETRACT and task.others and task.edited
-                and KnowledgeCompiler._is_empty_body(result.body)):
-            raise _InvalidResponse(
-                f"철회 결과가 사용자가 직접 고친 공유 문서 '{task.title}'의 내용을 모두 지웁니다."
-            )
-        if task.op is not DocOp.RETRACT and not result.body.strip():
-            raise _InvalidResponse("병합 결과 본문이 비어 있습니다.")
+        result = result.model_copy(update={"body": normalize_newlines(result.body)})
+        body = result.body
+        empty = KnowledgeCompiler._is_empty_body(body)
+        if task.op is DocOp.RETRACT:
+            if task.others and task.edited and empty:
+                raise _InvalidResponse(
+                    f"철회 결과가 사용자가 직접 고친 공유 문서 '{task.title}'의 내용을 모두 지웁니다."
+                )
+        elif empty:
+            raise _InvalidResponse("병합 결과 본문에 제목 외의 내용이 없습니다.")
         current = task.current_body or ""
-        if task.op is DocOp.APPEND and len(result.body) < APPEND_MIN_LENGTH_RATIO * len(current):
+        if task.op is DocOp.APPEND and len(body) < APPEND_MIN_LENGTH_RATIO * len(current):
             raise _InvalidResponse(
-                f"병합 결과({len(result.body)}자)가 기존 본문({len(current)}자)의 "
+                f"병합 결과({len(body)}자)가 기존 본문({len(current)}자)의 "
                 f"{APPEND_MIN_LENGTH_RATIO:.0%} 미만입니다."
+            )
+        if (task.op in (DocOp.REVISE, DocOp.RETRACT) and task.other_chars
+                and len(body.strip()) < SHARED_MIN_LENGTH_RATIO * task.other_chars):
+            raise _InvalidResponse(
+                f"병합 결과({len(body.strip())}자)가 다른 기여 원본들의 기여분({task.other_chars}자)의 "
+                f"{SHARED_MIN_LENGTH_RATIO:.0%} 미만입니다(다른 원본의 내용 유실)."
             )
         return result
 
@@ -437,8 +569,13 @@ class KnowledgeCompiler:
 
         `source_hash`가 None이면 원본 해시를 기록하는 대신 `sources` 행을 지운다.
         `requeue`의 원본들은 저장된 해시를 비워 다음 실행에서 다시 컴파일되게 한다.
+        `keep_file`인 삭제 작업은 DB 기록만 지우고 파일은 그대로 둔다.
         파일 작업에서 예외가 나면 트랜잭션 전체가 롤백된다. 예외는 잡지 않고 올린다.
+
+        Raises:
+            SourceCompileError: 작업을 결정한 뒤 위키 파일이 바뀌었을 때(아무것도 반영하지 않음).
         """
+        self._verify_unchanged([m.task for m in merged] + deletions)
         own_titles = [m.task.title for m in merged]
         all_titles = [item["title"] for item in self.db.list_catalog()]
         all_titles += [t for t in own_titles if t not in all_titles]
@@ -486,10 +623,29 @@ class KnowledgeCompiler:
                 )
                 write_wiki_file(m.task.path, frontmatter, bodies[m.task.title][0])
             for task in deletions:
+                if task.keep_file:
+                    continue
                 try:
                     os.remove(task.path)
                 except FileNotFoundError:
                     pass
+
+    @staticmethod
+    def _verify_unchanged(tasks: list[_DocTask]) -> None:
+        """작업을 결정할 때 읽은 위키 파일이 그 뒤로 바뀌지 않았는지 확인한다(명세 5.6절).
+
+        Args:
+            tasks: 반영할(쓰거나 지우거나 기록을 지울) 문서 작업들.
+
+        Raises:
+            SourceCompileError: 지문이 달라진 파일이 하나라도 있을 때.
+        """
+        for task in tasks:
+            if file_fingerprint(task.path) != task.fingerprint:
+                raise SourceCompileError(
+                    f"컴파일 중에 파일이 수정되었습니다: 문서 '{task.title}' ({task.path}). "
+                    "이 원본은 반영하지 않았으며 다음 실행에서 다시 처리합니다."
+                )
 
     def _delete_documents(self, deletions: list[_DocTask], now: int) -> None:
         """삭제 대상 문서를 지우거나, 다른 문서가 링크하면 자리표시로 바꾼다(명세 5.4절).

@@ -2,7 +2,7 @@
 import copy
 import os
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -11,13 +11,19 @@ from src.compiler.database import WikiDatabase
 
 
 class FakeLLM:
-    """미리 정한 응답을 순서대로 돌려주는 가짜 LLM. 응답이 Exception이면 raise한다."""
+    """미리 정한 응답을 순서대로 돌려주는 가짜 LLM.
 
-    def __init__(self, responses: list[dict[str, Any] | Exception]) -> None:
+    응답이 Exception이면 raise하고, 인자 없는 호출 가능 객체이면 호출해 그 반환값(dict)을
+    응답으로 쓴다. 호출 가능 응답은 "병합 도중"에 디스크를 바꾸는 시나리오를 흉내 낼 때 쓴다.
+    """
+
+    def __init__(
+        self, responses: list[dict[str, Any] | Exception | Callable[[], dict[str, Any]]]
+    ) -> None:
         """가짜 LLM을 만든다.
 
         Args:
-            responses: 호출 순서대로 돌려줄 응답(dict) 또는 던질 예외.
+            responses: 호출 순서대로 돌려줄 응답(dict), 던질 예외, 또는 호출해 응답을 얻을 함수.
         """
         self._responses = list(responses)
         self.calls: list[dict[str, Any]] = []
@@ -46,6 +52,8 @@ class FakeLLM:
         response = self._responses.pop(0)
         if isinstance(response, Exception):
             raise response
+        if callable(response):
+            response = response()
         return copy.deepcopy(response)
 
     def count(self, schema_name: str) -> int:
