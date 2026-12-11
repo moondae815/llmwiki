@@ -4,7 +4,7 @@ import os
 import pytest
 
 from conftest import FakeLLM, merged, plan
-from src.compiler.scanner import calculate_sha256
+from src.compiler.scanner import IncrementalScanner, calculate_sha256
 from src.compiler.wiki_files import read_wiki_file, write_wiki_file
 
 
@@ -51,12 +51,52 @@ def test_shared_document_is_retracted_not_deleted(ws):           # 시나리오 
     assert ws.db.get_document("RAG")["content"] == "# RAG\n\nb만 남음"
 
 
-def test_shared_document_with_nothing_left_is_deleted(ws):
-    # 다른 기여 원본이 있어도 철회 결과가 제목뿐이면 삭제한다(명세 5.4절)
+def _remove_a_with_empty_shared_retraction(ws, capsys) -> str:
+    """공유 RAG(직접 고치지 않음)에서 a.txt를 지우고 철회 결과가 비게 한다. stderr를 반환한다."""
     _shared_rag(ws)
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    capsys.readouterr()
     assert ws.compiler(FakeLLM([merged("# RAG")])).remove_source("a.txt") is True
+    return capsys.readouterr().err
+
+
+def test_shared_document_with_nothing_left_is_deleted_and_others_requeued(ws, capsys):
+    # 명세 5.4절 개정: 직접 고치지 않은 공유 문서의 철회 결과가 비면 삭제하되,
+    # 남은 기여 원본의 해시를 비워 다음 실행에서 다시 컴파일되게 하고 경고한다.
+    err = _remove_a_with_empty_shared_retraction(ws, capsys)
     assert not os.path.exists(_path(ws, "RAG")) and ws.db.get_document("RAG") is None
-    assert ws.db.get_contributions_for_source(ws.db.get_source_id("b.txt")) == {}
+    assert ws.db.get_source_hash("b.txt") == ""
+    assert "RAG" in err and "b.txt" in err
+    assert IncrementalScanner(ws.raw_dir, ws.db).scan().changed == ["b.txt"]
+
+
+def test_requeued_source_recreates_document(ws, capsys):
+    _remove_a_with_empty_shared_retraction(ws, capsys)
+    llm = FakeLLM([plan(("RAG", "b의 기여분")), merged("# RAG\n\nb의 기여분")])
+    assert ws.compiler(llm).compile_source("b.txt") is True
+    assert read_wiki_file(_path(ws, "RAG")).body == "# RAG\n\nb의 기여분"
+    assert ws.db.list_contributor_paths(ws.db.get_document("RAG")["id"]) == ["b.txt"]
+    assert ws.db.get_source_hash("b.txt") == calculate_sha256(os.path.join(ws.raw_dir, "b.txt"))
+
+
+def test_user_edited_shared_document_empty_retraction_fails(ws, capsys):
+    # 직접 고친 공유 문서의 철회 결과가 비면 잘못된 응답 → 재시도 후 원본 실패, 아무것도 바뀌지 않음
+    _shared_rag(ws)
+    rag_path = _path(ws, "RAG")
+    _edit_body(rag_path, "\n\nUSER_NOTE")
+    with open(rag_path, "rb") as f:
+        before = f.read()
+    old_hash = ws.db.get_source_hash("a.txt")
+    rag_id = ws.db.get_document("RAG")["id"]
+    llm = FakeLLM([merged("")] * 3)
+    assert ws.compiler(llm).remove_source("a.txt") is False
+    assert llm.count("wiki_merge") == 3
+    with open(rag_path, "rb") as f:
+        assert f.read() == before
+    assert ws.db.get_source_hash("a.txt") == old_hash
+    assert ws.db.list_contributor_paths(rag_id) == ["a.txt", "b.txt"]
+    err = capsys.readouterr().err
+    assert "a.txt" in err and "RAG" in err and "직접 고친" in err
 
 
 def test_sole_source_removal_deletes_document(ws):               # 시나리오 3

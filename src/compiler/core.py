@@ -119,6 +119,8 @@ class _DocTask:
     current_conflict_reason: str | None
     frontmatter: dict[str, Any] = field(default_factory=dict)
     retract: str | None = None
+    others: list[str] = field(default_factory=list)
+    edited: bool = False
 
 
 @dataclass
@@ -231,7 +233,8 @@ class KnowledgeCompiler:
         """
         tasks = [self._decide(title, content, old.get(title)) for title, content in planned]
         new_titles = {title for title, _ in planned}
-        tasks += [self._decide_old_only(title, old[title]) for title in sorted(old) if title not in new_titles]
+        tasks += [self._decide_old_only(source_key, title, old[title])
+                  for title in sorted(old) if title not in new_titles]
         merged: list[_MergedDoc] = []
         deletions: list[_DocTask] = []
         for task in tasks:
@@ -243,7 +246,15 @@ class KnowledgeCompiler:
                 deletions.append(task)
             else:
                 merged.append(m)
-        self._apply(source_key, source_hash, merged, deletions)
+        requeue = sorted({p for task in deletions for p in task.others})
+        self._apply(source_key, source_hash, merged, deletions, requeue)
+        for task in deletions:
+            if task.others:
+                print(
+                    f"경고 ({source_key}): 공유 문서 '{task.title}'의 철회 결과가 비어 문서를 삭제했습니다. "
+                    f"다음 원본은 다음 실행에서 다시 컴파일됩니다: {', '.join(task.others)}",
+                    file=sys.stderr,
+                )
 
     def _read_source(self, source_key: str) -> tuple[str, str]:
         """원본을 읽어 (텍스트, SHA-256 해시)를 반환한다. 해시는 읽은 바이트로 계산한다."""
@@ -308,11 +319,12 @@ class KnowledgeCompiler:
                             retract=retract)
         return _DocTask(title, DocOp.CREATE, path, content, None, None)
 
-    def _decide_old_only(self, title: str, retract: str) -> _DocTask:
+    def _decide_old_only(self, source_key: str, title: str, retract: str) -> _DocTask:
         """이 원본이 이전에만 기여한 문서의 작업(철회 또는 삭제)을 정한다(명세 5.2절 표, 5.4절).
 
         다른 기여 원본이 있으면 철회. 유일한 기여 원본이면 디스크 본문과 DB `content`를
         strip 후 비교해 같거나 파일이 없으면 삭제, 다르면(사용자가 고침) 철회한다.
+        철회 작업에는 다른 기여 원본 목록(`others`)과 사용자 수정 여부(`edited`)를 담는다.
         """
         path = wiki_path(self.wiki_dir, title)
         row = self.db.get_document(title)
@@ -320,15 +332,15 @@ class KnowledgeCompiler:
             raise SourceCompileError(f"기여분이 가리키는 문서 '{title}'이(가) DB에 없습니다.")
         wiki_file = self._read_existing(title, path)
         db_body = row["content"] or ""
-        if self.db.count_contributors(row["id"]) <= 1 and (
-            wiki_file is None or wiki_file.body.strip() == db_body.strip()
-        ):
+        edited = wiki_file is not None and wiki_file.body.strip() != db_body.strip()
+        others = [p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
+        if not others and not edited:
             return _DocTask(title, DocOp.DELETE, path, None, None, None)
         if wiki_file is not None:
             return _DocTask(title, DocOp.RETRACT, path, None, wiki_file.body,
-                            row["conflict_reason"], wiki_file.frontmatter, retract)
+                            row["conflict_reason"], wiki_file.frontmatter, retract, others, edited)
         return _DocTask(title, DocOp.RETRACT, path, None, db_body, row["conflict_reason"],
-                        retract=retract)
+                        retract=retract, others=others, edited=edited)
 
     def _read_existing(self, title: str, path: str) -> WikiFile | None:
         """위키 파일을 읽고, 프론트매터를 해석할 수 없으면 경고한다. 파일이 없으면 None."""
@@ -364,7 +376,16 @@ class KnowledgeCompiler:
 
     @staticmethod
     def _check_merge(task: _DocTask, result: MergeResult) -> MergeResult:
-        """병합 응답의 추가 검증(빈 본문, 추가 작업의 내용 유실). 철회에서는 빈 본문이 유효하다."""
+        """병합 응답의 추가 검증(빈 본문, 추가 작업의 내용 유실).
+
+        철회에서는 빈 본문이 유효하다. 단, 다른 기여 원본이 남은 문서를 사용자가 직접 고쳤다면
+        빈 결과(제목·빈 줄뿐)는 잘못된 응답이다(명세 5.4절 개정).
+        """
+        if (task.op is DocOp.RETRACT and task.others and task.edited
+                and KnowledgeCompiler._is_empty_body(result.body)):
+            raise _InvalidResponse(
+                f"철회 결과가 사용자가 직접 고친 공유 문서 '{task.title}'의 내용을 모두 지웁니다."
+            )
         if task.op is not DocOp.RETRACT and not result.body.strip():
             raise _InvalidResponse("병합 결과 본문이 비어 있습니다.")
         current = task.current_body or ""
@@ -410,10 +431,12 @@ class KnowledgeCompiler:
         source_hash: str | None,
         merged: list[_MergedDoc],
         deletions: list[_DocTask],
+        requeue: list[str],
     ) -> None:
         """DB 트랜잭션 하나 안에서 문서·기여분·링크·삭제·해시를 반영하고 마지막에 파일을 쓰고 지운다.
 
         `source_hash`가 None이면 원본 해시를 기록하는 대신 `sources` 행을 지운다.
+        `requeue`의 원본들은 저장된 해시를 비워 다음 실행에서 다시 컴파일되게 한다.
         파일 작업에서 예외가 나면 트랜잭션 전체가 롤백된다. 예외는 잡지 않고 올린다.
         """
         own_titles = [m.task.title for m in merged]
@@ -448,6 +471,8 @@ class KnowledgeCompiler:
             for title, (_, targets) in bodies.items():
                 self._replace_links(doc_ids[title], title, targets, now)
             self._delete_documents(deletions, now)
+            for path in requeue:
+                self.db.upsert_source(path, "")
             if source_hash is None:
                 self.db.delete_source(source_key)
             if merged or deletions:
