@@ -1,180 +1,221 @@
+"""KnowledgeCompiler: 계획 → 병합 → 원자적 반영 테스트(이전 기여분이 없는 원본)."""
 import os
-import shutil
-import unittest.mock as mock
+
 import pytest
-from src.compiler.database import WikiDatabase
-from src.compiler.core import KnowledgeCompiler
 
-@pytest.fixture
-def setup_compiler():
-    raw_dir = "tests/test_raw"
-    wiki_dir = "tests/test_wiki"
-    db_path = "tests/test_core.db"
-    
-    os.makedirs(raw_dir, exist_ok=True)
-    os.makedirs(wiki_dir, exist_ok=True)
-    
-    db = WikiDatabase(db_path)
-    
-    # Mock LLM Client
-    mock_llm = mock.MagicMock()
-    
-    compiler = KnowledgeCompiler(raw_dir, wiki_dir, db, mock_llm)
-    
-    yield compiler, raw_dir, wiki_dir, db, mock_llm
-    
-    db.close()
-    for path in [db_path, raw_dir, wiki_dir]:
-        if os.path.exists(path):
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-            else:
-                os.remove(path)
-
-def test_compile_new_document(setup_compiler):
-    compiler, raw_dir, wiki_dir, db, mock_llm = setup_compiler
-
-    # 1. 새 파일 작성
-    source_path = os.path.join(raw_dir, "ai_agent.txt")
-    with open(source_path, "w", encoding="utf-8") as f:
-        f.write("An AI Agent is a system that can plan and use tools.")
-
-    # 2. LLM Mock 응답 정의
-    mock_llm.generate_compilation.return_value = {
-        "action": "CREATE_NEW",
-        "target_document": "AI_Agent",
-        "content_to_insert": "# AI Agent\n\nAI Agent is an autonomous system.",
-        "summary": "AI Agent의 동작 원리와 도구 사용을 설명함.",
-        "wiki_links": ["RAG", "Tool_Use"],
-        "conflict_detected": False,
-        "conflict_reason": ""
-    }
-
-    # 3. 컴파일러 실행
-    compiler.compile_file(source_path)
-
-    # 4. 검증: 위키 파일이 생성되었는가?
-    target_wiki_path = os.path.join(wiki_dir, "AI_Agent.md")
-    assert os.path.exists(target_wiki_path)
-    with open(target_wiki_path, "r", encoding="utf-8") as f:
-        content = f.read()
-        assert "title: AI_Agent" in content
-        assert "AI Agent is an autonomous system." in content
-
-    # 5. 검증: DB에 메타데이터와 링크가 저장되었는가?
-    cursor = db.conn.cursor()
-    cursor.execute("SELECT * FROM documents WHERE title='AI_Agent'")
-    doc = cursor.fetchone()
-    assert doc is not None
-    assert doc["has_conflict"] == 0
-    assert doc["summary"] == "AI Agent의 동작 원리와 도구 사용을 설명함."
-
-    # 미존재 링크에 대한 임시 문서가 선제 등록되었는지 검사
-    cursor.execute("SELECT * FROM documents WHERE title='Tool_Use'")
-    tool_doc = cursor.fetchone()
-    assert tool_doc is not None
-    assert tool_doc["summary"] == "임시 지식"
-
-    # INDEX.md가 자동 생성되고 임시 지식이 제외되었는지 검사
-    index_path = os.path.join(wiki_dir, "INDEX.md")
-    assert os.path.exists(index_path)
-    with open(index_path, "r", encoding="utf-8") as f:
-        index_content = f.read()
-        # 포맷 검증
-        assert "- [[AI_Agent]] : AI Agent의 동작 원리와 도구 사용을 설명함." in index_content
-        # 임시 지식은 제외(Filtering) 검증
-        assert "Tool_Use" not in index_content
-
-    # 가상의 RAG 문서 정보 추가 후 링크 검증
-    # (이미 compile_file 내에서 RAG에 대한 임시 지식이 들어갔으나, upsert하여 실제 지식으로 만듦)
-    rag_id = db.upsert_document("RAG", "wiki/RAG.md", "RAG 본문", 0, "RAG 요약", 0)
-    doc_id = doc["id"]
-    
-    # 컴파일러가 추출한 links 테이블 검토
-    compiler.process_extracted_links(doc_id, ["RAG", "Tool_Use"])
-    backlinks = db.get_backlinks(rag_id)
-    assert len(backlinks) == 1
-    assert backlinks[0]["title"] == "AI_Agent"
+from conftest import FakeLLM, merged, plan
+from src.compiler import core
+from src.compiler.scanner import calculate_sha256
+from src.compiler.wiki_files import read_wiki_file, write_wiki_file
 
 
-def test_compile_conflict_and_update(setup_compiler):
-    compiler, raw_dir, wiki_dir, db, mock_llm = setup_compiler
-
-    # 1. 기존 문서 생성
-    source_path = os.path.join(raw_dir, "conflict_doc.txt")
-    with open(source_path, "w", encoding="utf-8") as f:
-        f.write("Original text.")
-
-    # 2. 첫 컴파일 (CREATE_NEW)
-    mock_llm.generate_compilation.return_value = {
-        "action": "CREATE_NEW",
-        "target_document": "Conflict_Doc",
-        "content_to_insert": "# Conflict Doc\n\nOriginal wiki content.",
-        "summary": "최초 작성",
-        "wiki_links": [],
-        "conflict_detected": False,
-        "conflict_reason": ""
-    }
-    compiler.compile_file(source_path)
-
-    # 3. 충돌 감지 및 업데이트 시나리오 (UPDATE)
-    mock_llm.generate_compilation.return_value = {
-        "action": "UPDATE",
-        "target_document": "Conflict_Doc",
-        "content_to_insert": "New content that conflicts.",
-        "summary": "충돌 정보 업데이트",
-        "wiki_links": [],
-        "conflict_detected": True,
-        "conflict_reason": "기존 지식과 상반되는 주장 발견"
-    }
-    compiler.compile_file(source_path)
-
-    # 4. 검증: 파일 업데이트 및 충돌 마킹 확인
-    target_wiki_path = os.path.join(wiki_dir, "Conflict_Doc.md")
-    assert os.path.exists(target_wiki_path)
-    with open(target_wiki_path, "r", encoding="utf-8") as f:
-        file_content = f.read()
-        
-        # Frontmatter 검증
-        assert "conflict: true" in file_content
-        # 본문 최상단 warning 배너 검증
-        assert "> [!WARNING]" in file_content
-        assert "지식 충돌이 감지되었습니다. 사유: 기존 지식과 상반되는 주장 발견" in file_content
-        # 기존 텍스트에 덧붙여졌는지(Append) 검증
-        assert "Original wiki content." in file_content
-        assert "New content that conflicts." in file_content
-
-    # DB 필드 검증
-    cursor = db.conn.cursor()
-    cursor.execute("SELECT * FROM documents WHERE title='Conflict_Doc'")
-    doc = cursor.fetchone()
-    assert doc is not None
-    assert doc["has_conflict"] == 1
-    assert doc["summary"] == "충돌 정보 업데이트"
+def _scenario_one(ws) -> FakeLLM:
+    ws.write("note.txt", "원본")
+    llm = FakeLLM([plan(("AI Agent", "a"), ("RAG", "r"), ("Tool_Use", "t")),
+                   merged("# AI_Agent\n\n[[RAG]] 와 [[Planning]]"), merged("# RAG\n\nr"), merged("# Tool_Use\n\nt")])
+    assert ws.compiler(llm).compile_source("note.txt") is True
+    return llm
 
 
-def test_compile_file_llm_exception(setup_compiler):
-    compiler, raw_dir, wiki_dir, db, mock_llm = setup_compiler
+def test_one_source_creates_three_documents(ws):          # 명세 시나리오 1
+    llm = _scenario_one(ws)
+    assert llm.count("wiki_plan") == 1 and llm.count("wiki_merge") == 3
+    assert sorted(os.listdir(ws.wiki_dir)) == ["AI_Agent.md", "RAG.md", "Tool_Use.md"]
+    f = read_wiki_file(os.path.join(ws.wiki_dir, "AI_Agent.md"))
+    assert f.frontmatter == {"title": "AI_Agent", "summary": "요약", "sources": ["note.txt"]}
+    sid = ws.db.get_source_id("note.txt")
+    assert ws.db.get_contributions_for_source(sid) == {"AI_Agent": "a", "RAG": "r", "Tool_Use": "t"}
+    assert [b["title"] for b in ws.db.get_backlinks(ws.db.get_document("RAG")["id"])] == ["AI_Agent"]
+    assert ws.db.get_document("Planning")["is_placeholder"] == 1
+    assert not os.path.exists(os.path.join(ws.wiki_dir, "Planning.md"))
+    assert ws.db.get_source_hash("note.txt") == calculate_sha256(os.path.join(ws.raw_dir, "note.txt"))
 
-    # 1. 새 파일 작성
-    source_path = os.path.join(raw_dir, "exception_doc.txt")
-    with open(source_path, "w", encoding="utf-8") as f:
-        f.write("Some content.")
 
-    # 2. LLM Client에서 예외가 발생하도록 설정
-    mock_llm.generate_compilation.side_effect = Exception("LLM connection timed out")
+def test_second_source_appends_using_disk_body(ws):
+    # a.txt로 RAG 생성 → 사용자가 RAG.md 본문 끝에 "USER_NOTE" 추가 → b.txt가 RAG에 추가
+    ws.write("a.txt", "a의 내용")
+    llm1 = FakeLLM([plan(("RAG", "a의 내용")), merged("# RAG\n\nFROM_A")])
+    assert ws.compiler(llm1).compile_source("a.txt") is True
+    rag_path = os.path.join(ws.wiki_dir, "RAG.md")
+    f = read_wiki_file(rag_path)
+    write_wiki_file(rag_path, f.frontmatter, f.body + "\n\nUSER_NOTE")
 
-    # 3. 컴파일러 실행 (예외가 발생하더라도 크래시 없이 안전하게 리턴되어야 함)
-    try:
-        compiler.compile_file(source_path)
-    except Exception as e:
-        pytest.fail(f"compile_file raised an exception: {e}")
+    ws.write("b.txt", "b의 내용")
+    llm2 = FakeLLM([plan(("RAG", "b의 내용")), merged("# RAG\n\nFROM_A\n\nUSER_NOTE\n\nb의 내용")])
+    assert ws.compiler(llm2).compile_source("b.txt") is True
+    merge_call = [c for c in llm2.calls if c["schema_name"] == "wiki_merge"][0]
+    assert "USER_NOTE" in merge_call["user"] and "b의 내용" in merge_call["user"]
+    assert ws.db.count_contributors(ws.db.get_document("RAG")["id"]) == 2
+    assert read_wiki_file(rag_path).frontmatter["sources"] == ["a.txt", "b.txt"]
 
-    # 4. 검증: 위키 파일이 생성되지 않았어야 함
-    target_wiki_path = os.path.join(wiki_dir, "exception_doc.md")
-    assert not os.path.exists(target_wiki_path)
 
-    # 5. DB에도 저장되지 않았어야 함
-    cursor = db.conn.cursor()
-    cursor.execute("SELECT * FROM documents WHERE title='exception_doc'")
-    assert cursor.fetchone() is None
+def test_existing_file_without_db_row_is_appended_not_overwritten(ws):   # 시나리오 4-1
+    write_wiki_file(os.path.join(ws.wiki_dir, "RAG.md"), {"title": "RAG", "tags": ["손글"]}, "# RAG\n\nHAND_WRITTEN " + "x" * 200)
+    write_wiki_file(os.path.join(ws.wiki_dir, "Untouched.md"), {"title": "Untouched"}, "# Untouched")
+    ws.write("a.txt", "원본")
+    llm = FakeLLM([plan(("RAG", "r")), merged("# RAG\n\nHAND_WRITTEN " + "x" * 200 + "\n\nr")])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert "HAND_WRITTEN" in llm.calls[1]["user"]
+    assert read_wiki_file(os.path.join(ws.wiki_dir, "RAG.md")).frontmatter["tags"] == ["손글"]
+    assert os.path.exists(os.path.join(ws.wiki_dir, "Untouched.md")) and ws.db.get_document("Untouched") is None
+
+
+def test_missing_file_with_db_row_uses_db_content(ws):                   # Review Focus 5
+    # a.txt로 RAG 생성("# RAG\n\nFROM_A") → RAG.md를 os.remove → b.txt가 RAG에 추가
+    ws.write("a.txt", "a의 내용")
+    assert ws.compiler(FakeLLM([plan(("RAG", "a")), merged("# RAG\n\nFROM_A")])).compile_source("a.txt") is True
+    rag_path = os.path.join(ws.wiki_dir, "RAG.md")
+    os.remove(rag_path)
+
+    ws.write("b.txt", "b의 내용")
+    llm = FakeLLM([plan(("RAG", "b")), merged("# RAG\n\nFROM_A\n\nb")])
+    assert ws.compiler(llm).compile_source("b.txt") is True
+    merge_call = [c for c in llm.calls if c["schema_name"] == "wiki_merge"][0]
+    assert "FROM_A" in merge_call["user"]
+    assert read_wiki_file(rag_path).body == "# RAG\n\nFROM_A\n\nb"
+
+
+def test_empty_plan_records_hash(ws):                                    # 시나리오 7
+    ws.write("a.txt", "잡담"); llm = FakeLLM([plan()])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert ws.db.get_source_hash("a.txt") is not None and os.listdir(ws.wiki_dir) == []
+
+
+def test_whitespace_only_source_skips_llm(ws):                           # Review Focus 3
+    ws.write("a.txt", "  \n\n"); llm = FakeLLM([])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert llm.calls == [] and ws.db.get_source_hash("a.txt") is not None
+
+
+def test_non_utf8_source_fails_cleanly(ws, capsys):                      # Review Focus 3
+    with open(os.path.join(ws.raw_dir, "bin.dat"), "wb") as f:
+        f.write(b"\xff\xfe\x00\x81")
+    assert ws.compiler(FakeLLM([])).compile_source("bin.dat") is False
+    assert "bin.dat" in capsys.readouterr().err and ws.db.get_source_hash("bin.dat") is None
+
+
+def test_merge_failure_writes_nothing(ws):                               # 시나리오 8
+    ws.write("a.txt", "원본")
+    llm = FakeLLM([plan(("A", "a"), ("B", "b")), merged("# A\n\na")] + [RuntimeError("down")] * 3)
+    assert ws.compiler(llm).compile_source("a.txt") is False
+    assert os.listdir(ws.wiki_dir) == [] and ws.db.get_document("A") is None and ws.db.get_source_hash("a.txt") is None
+
+
+def test_retry_after_invalid_response(ws):                               # 시나리오 9
+    ws.write("a.txt", "원본")
+    llm = FakeLLM([{"wrong": 1}, plan(("A", "a")), merged("", "s"), merged("# A\n\na")])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert llm.count("wiki_plan") == 2 and llm.count("wiki_merge") == 2
+
+
+@pytest.mark.parametrize("title,expected_file", [("../../evil", "evil.md"), ("a/b\\c", "abc.md")])
+def test_hostile_titles_stay_inside_wiki_dir(ws, title, expected_file):  # 시나리오 10
+    ws.write("a.txt", "원본"); llm = FakeLLM([plan((title, "x")), merged("# t\n\nx")])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert os.listdir(ws.wiki_dir) == [expected_file]
+    assert not os.path.exists(os.path.join(os.path.dirname(ws.wiki_dir), "evil.md"))
+
+
+@pytest.mark.parametrize("title", ["CON", "", "INDEX"])
+def test_invalid_titles_fail_the_source(ws, title):                      # 시나리오 10
+    ws.write("a.txt", "원본"); llm = FakeLLM([plan((title, "x"))] * 3)
+    assert ws.compiler(llm).compile_source("a.txt") is False and os.listdir(ws.wiki_dir) == []
+
+
+def test_duplicate_and_case_variant_titles_merge_once(ws):               # Review Focus 4, 시나리오 10
+    ws.db.upsert_document("RAG", "RAG.md", "# RAG\n\n기존", 0, "s")
+    ws.write("a.txt", "원본"); llm = FakeLLM([plan(("rag", "첫째"), ("RAG", "둘째")), merged("# RAG\n\n기존 첫째 둘째")])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert llm.count("wiki_merge") == 1 and "첫째" in llm.calls[1]["user"] and "둘째" in llm.calls[1]["user"]
+    assert os.listdir(ws.wiki_dir) == ["RAG.md"]
+
+
+def test_append_shrink_is_rejected(ws):                                  # 시나리오 12
+    # 기존 RAG 본문 400자. 추가 병합 응답이 100자 → 3회 모두 실패 → False, 파일 내용 불변
+    rag_path = os.path.join(ws.wiki_dir, "RAG.md")
+    body = "# RAG\n\n" + "x" * 393
+    assert len(body) == 400
+    write_wiki_file(rag_path, {"title": "RAG"}, body)
+    ws.write("a.txt", "원본")
+    short = "# RAG\n\n" + "y" * 93
+    llm = FakeLLM([plan(("RAG", "r"))] + [merged(short)] * 3)
+    assert ws.compiler(llm).compile_source("a.txt") is False
+    assert llm.count("wiki_merge") == 3
+    assert read_wiki_file(rag_path).body == body
+    assert ws.db.get_document("RAG") is None and ws.db.get_source_hash("a.txt") is None
+
+
+def test_input_limit_fails_without_calling(ws, capsys):                  # 시나리오 13
+    ws.write("a.txt", "가" * 500); llm = FakeLLM([])
+    assert ws.compiler(llm, max_input_chars=300).compile_source("a.txt") is False
+    assert llm.calls == [] and "300" in capsys.readouterr().err
+
+
+def test_document_cap_truncates_with_warning(ws, capsys):
+    ws.write("a.txt", "원본"); llm = FakeLLM([plan(("A", "a"), ("B", "b"), ("C", "c")), merged("# A\n\na"), merged("# B\n\nb")])
+    assert ws.compiler(llm, max_documents_per_source=2).compile_source("a.txt") is True
+    assert sorted(os.listdir(ws.wiki_dir)) == ["A.md", "B.md"] and "C" in capsys.readouterr().err
+
+
+def test_conflict_goes_to_frontmatter_not_body(ws):
+    ws.write("a.txt", "원본"); llm = FakeLLM([plan(("A", "a")), merged("# A\n\na", conflict=True, reason="연도가 다름")])
+    ws.compiler(llm).compile_source("a.txt")
+    f = read_wiki_file(os.path.join(ws.wiki_dir, "A.md"))
+    assert f.frontmatter["conflict"] is True and f.frontmatter["conflict_reason"] == "연도가 다름"
+    assert "WARNING" not in f.body and "연도가 다름" not in f.body
+    d = ws.db.get_document("A"); assert d["has_conflict"] == 1 and d["conflict_reason"] == "연도가 다름"
+
+
+def test_summary_truncated_to_200(ws):
+    ws.write("a.txt", "원본"); llm = FakeLLM([plan(("A", "a")), merged("# A\n\na", summary="가" * 300)])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    assert ws.db.get_document("A")["summary"] == "가" * 200
+    assert read_wiki_file(os.path.join(ws.wiki_dir, "A.md")).frontmatter["summary"] == "가" * 200
+
+
+def test_index_excludes_placeholders(ws):
+    # 시나리오 1과 같은 컴파일 후 update_index_file()
+    _scenario_one(ws)
+    ws.compiler(FakeLLM([])).update_index_file()
+    index_path = os.path.join(ws.wiki_dir, "INDEX.md")
+    text = open(index_path, encoding="utf-8").read()
+    assert "Planning" not in text
+    assert text.splitlines()[-3:] == [
+        "- [[AI_Agent]] : 요약", "- [[RAG]] : 요약", "- [[Tool_Use]] : 요약"]
+
+
+def test_broken_frontmatter_warns(ws, capsys):
+    rag_path = os.path.join(ws.wiki_dir, "RAG.md")
+    with open(rag_path, "w", encoding="utf-8") as f:
+        f.write("---\ntags: [손글\n---\n\n# RAG\n\n기존 본문\n")
+    ws.write("a.txt", "원본")
+    llm = FakeLLM([plan(("RAG", "r")), merged("# RAG\n\n기존 본문\n\nr")])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    err = capsys.readouterr().err
+    assert "RAG" in err and "프론트매터" in err
+
+
+def test_non_utf8_wiki_file_fails_source(ws, capsys):
+    rag_path = os.path.join(ws.wiki_dir, "RAG.md")
+    with open(rag_path, "wb") as f:
+        f.write(b"# RAG\n\n\xff\xfe")
+    ws.write("a.txt", "원본")
+    llm = FakeLLM([plan(("RAG", "r"))])
+    assert ws.compiler(llm).compile_source("a.txt") is False
+    assert "a.txt" in capsys.readouterr().err
+    assert ws.db.get_document("RAG") is None and ws.db.get_source_hash("a.txt") is None
+    with open(rag_path, "rb") as f:
+        assert f.read() == b"# RAG\n\n\xff\xfe"
+
+
+def test_file_write_failure_rolls_back_db(ws, monkeypatch):
+    ws.write("a.txt", "원본")
+    llm = FakeLLM([plan(("A", "a")), merged("# A\n\n[[Ghost]]")])
+
+    def boom(path, frontmatter, body):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(core, "write_wiki_file", boom)
+    assert ws.compiler(llm).compile_source("a.txt") is False
+    assert ws.db.get_document("A") is None and ws.db.get_document("Ghost") is None
+    assert ws.db.get_source_hash("a.txt") is None and ws.db.get_source_id("a.txt") is None
