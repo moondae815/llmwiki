@@ -1,6 +1,7 @@
 """위키 컴파일러: 원본 하나를 계획 → 문서별 작업 결정 → 병합 → 원자적 반영으로 처리한다."""
 import hashlib
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -8,7 +9,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Protocol, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from src.compiler.database import WikiDatabase
 from src.compiler.prompts import (
@@ -32,6 +33,8 @@ SUMMARY_MAX_CHARS = 200
 APPEND_MIN_LENGTH_RATIO = 0.5
 # 다른 기여 원본이 있는 문서의 개정·철회 결과가 지켜야 할 최소 길이(다른 원본 기여분 길이 합 대비).
 SHARED_MIN_LENGTH_RATIO = 0.3
+MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
+_SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
 # 파일이 없을 때의 지문 값(SHA-256 16진수와 겹치지 않는다).
 MISSING_FINGERPRINT = "missing"
 
@@ -169,6 +172,7 @@ class _DocTask:
         fingerprint: 작업을 결정할 때 읽은 위키 파일의 지문(`file_fingerprint`). 반영 직전에 다시 비교한다.
         other_chars: 이 원본을 뺀 다른 기여 원본들의 저장된 기여분 길이 합.
         other_contents: 이 원본을 뺀 다른 기여 원본들의 저장된 기여분(병합 호출에 '반드시 유지'로 알린다).
+        user_edited: 사용자가 이 문서에 손댄 적이 있는지(이번에 직접 고친 본문에서 출발했거나 DB에 기록됨).
         keep_file: True면 DB 기록만 지우고 파일은 그대로 둔다(직접 고친 문서의 빈 철회 결과).
         rebuild: True면 다른 원본의 내용을 지킬 수 없어 문서를 지우고 기여 원본들을 다시 컴파일한다.
     """
@@ -188,6 +192,7 @@ class _DocTask:
     keep_file: bool = False
     rebuild: bool = False
     other_contents: list[str] = field(default_factory=list)
+    user_edited: bool = False
 
 
 @dataclass
@@ -428,15 +433,26 @@ class KnowledgeCompiler:
         op = DocOp.REVISE if retract is not None else DocOp.APPEND
         others = ([p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
                   if row is not None else [])
-        if wiki_file is not None and wiki_file.body.strip():
-            # DB 행이 없는 파일은 사용자가 만든 문서이므로 직접 고친 문서로 본다.
-            edited = row is None or wiki_file.body.strip() != (row["content"] or "").strip()
+        touched = bool(row and row["user_edited"])
+        has_disk_body = wiki_file is not None and bool(wiki_file.body.strip())
+        # DB 행이 없는 파일은 사용자가 만든 문서이므로 직접 고친 문서로 본다.
+        edited = has_disk_body and (
+            row is None or wiki_file.body.strip() != (row["content"] or "").strip()
+        )
+        exists = has_disk_body or (row is not None and not row["is_placeholder"])
+        if exists and retract is not None and not others and not edited and not touched:
+            # 이 원본만 기여했고 사용자가 손댄 적 없는 문서: 옛 본문을 모델에 보여 줄 이유가 없다.
+            # 새 내용만으로 다시 써서 옛 내용이 남을 수 없게 한다.
+            return _DocTask(title, DocOp.CREATE, path, content, None, None, frontmatter,
+                            fingerprint=fingerprint)
+        if has_disk_body:
             return _DocTask(title, op, path, content, wiki_file.body, conflict_reason, frontmatter,
-                            retract, others, edited, fingerprint=fingerprint, other_chars=other_chars)
+                            retract, others, edited, fingerprint=fingerprint, other_chars=other_chars,
+                            user_edited=edited or touched)
         if row is not None and not row["is_placeholder"]:
             return _DocTask(title, op, path, content, row["content"] or "", conflict_reason,
                             frontmatter, retract, others, fingerprint=fingerprint,
-                            other_chars=other_chars)
+                            other_chars=other_chars, user_edited=touched)
         return _DocTask(title, DocOp.CREATE, path, content, None, None, frontmatter,
                         fingerprint=fingerprint)
 
@@ -473,7 +489,8 @@ class KnowledgeCompiler:
         return _DocTask(title, DocOp.RETRACT, path, None,
                         disk_body if disk_body is not None else db_body, row["conflict_reason"],
                         frontmatter, retract, others, edited, fingerprint=fingerprint,
-                        other_chars=self._other_chars(row, source_key))
+                        other_chars=self._other_chars(row, source_key),
+                        user_edited=edited or bool(row["user_edited"]))
 
     def _is_unchanged(self, title: str, content: str, previous: str | None) -> bool:
         """이 원본이 문서에 반영할 내용이 이전 기여분과 같아 병합할 필요가 없는지 확인한다.
@@ -613,6 +630,12 @@ class KnowledgeCompiler:
                 return result
         elif empty:
             raise _InvalidResponse("병합 결과 본문에 제목 외의 내용이 없습니다.")
+        leftover = KnowledgeCompiler._leftover_retracted(task, body)
+        if leftover:
+            raise _InvalidResponse(
+                f"걷어낼 내용의 다음 문장이 결과에 그대로 남아 있습니다: '{leftover}'. "
+                "이 문장은 같은 원본의 옛 내용이므로 문서에서 제거해야 합니다."
+            )
         current = task.current_body or ""
         if task.op is DocOp.APPEND and len(body) < APPEND_MIN_LENGTH_RATIO * len(current):
             raise _InvalidResponse(
@@ -634,6 +657,38 @@ class KnowledgeCompiler:
             )
         return result
 
+    @staticmethod
+    def _leftover_retracted(task: _DocTask, body: str) -> str | None:
+        """걷어내야 할 문장이 병합 결과에 글자 그대로 남아 있는지 찾는다.
+
+        '걷어낼 내용'의 문장 가운데 새로 반영할 내용에도, 다른 원본의 기여분에도 없는 것이
+        결과 본문에 그대로 있으면 걷어내기가 이루어지지 않은 것이다. 공백 차이는 무시하고,
+        제목 줄과 `MIN_LEFTOVER_CHARS`보다 짧은 문장은 검사하지 않는다. 다른 말로 바꿔 남긴 것은 잡지 못한다.
+
+        Args:
+            task: 병합 작업(개정·철회일 때만 검사한다).
+            body: 정규화된 병합 결과 본문.
+
+        Returns:
+            남아 있는 첫 문장. 없으면 None.
+        """
+        if task.op not in (DocOp.REVISE, DocOp.RETRACT) or not task.retract:
+            return None
+
+        def flat(text: str) -> str:
+            return " ".join(text.split())
+
+        keep = flat("\n".join([task.add or "", *task.other_contents]))
+        result = flat(body)
+        for line in task.retract.split("\n"):
+            if line.lstrip().startswith("#"):
+                continue
+            for sentence in _SENTENCE_END.split(line):
+                sentence = flat(sentence)
+                if len(sentence) >= MIN_LEFTOVER_CHARS and sentence not in keep and sentence in result:
+                    return sentence
+        return None
+
     def _call_llm(
         self,
         label: str,
@@ -643,7 +698,10 @@ class KnowledgeCompiler:
         schema_name: str,
         check: Callable[[_M], _T],
     ) -> _T:
-        """입력 한도를 확인하고, 검증에 성공할 때까지 같은 호출을 최대 1 + max_retries회 시도한다.
+        """입력 한도를 확인하고, 검증에 성공할 때까지 호출을 최대 1 + max_retries회 시도한다.
+
+        응답이 검증에서 거부되면(규격 불일치 포함) 다음 시도의 user 프롬프트 끝에 거부 이유를 덧붙인다.
+        같은 요청을 그대로 다시 보내면 같은 답이 나오기 쉽기 때문이다. 통신 오류는 덧붙이지 않는다.
 
         Raises:
             SourceCompileError: 입력 한도 초과 또는 모든 시도 실패.
@@ -655,12 +713,20 @@ class KnowledgeCompiler:
             )
         attempts = 1 + self.settings.max_retries
         last_error: Exception | None = None
+        feedback = ""
         for _ in range(attempts):
             try:
-                raw = self.llm.complete_json(system, user, model.model_json_schema(), schema_name)
+                raw = self.llm.complete_json(
+                    system, user + feedback, model.model_json_schema(), schema_name
+                )
                 return check(model.model_validate(raw))
             except Exception as e:  # LLM 통신 오류와 응답 검증 실패를 모두 재시도한다.
                 last_error = e
+                if isinstance(e, (_InvalidResponse, ValidationError)):
+                    feedback = (
+                        f"\n\n## 이전 응답이 거부된 이유\n{e}\n"
+                        "이 문제를 고쳐서 다시 응답하세요."
+                    )
         raise SourceCompileError(
             f"{label} 호출이 {attempts}회 모두 실패했습니다: {last_error}"
         ) from last_error
@@ -706,6 +772,7 @@ class KnowledgeCompiler:
                     summary=self._summary(r),
                     has_conflict=1 if r.conflict_detected else 0,
                     conflict_reason=r.conflict_reason if r.conflict_detected else None,
+                    user_edited=1 if m.task.user_edited else 0,
                 )
             if source_hash is not None:
                 source_id = self.db.upsert_source(source_key, source_hash)

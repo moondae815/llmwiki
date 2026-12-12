@@ -129,7 +129,7 @@ def test_context_manager(tmp_path):
 
 
 def test_new_db_sets_schema_version(temp_db):
-    assert temp_db.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert temp_db.conn.execute("PRAGMA user_version").fetchone()[0] == 3
 
 def test_old_schema_db_is_rejected(tmp_path):
     p = tmp_path / "old.db"
@@ -208,3 +208,38 @@ def test_placeholder_helpers(temp_db):
     assert temp_db.delete_orphan_placeholders() == 1
     assert temp_db.get_document("Q") is None and temp_db.get_document("P")["is_placeholder"] == 1
     assert [r["title"] for r in temp_db.list_catalog()] == ["A", "P"]
+
+
+def test_new_database_is_schema_v3_with_user_edited_flag(temp_db):
+    assert temp_db.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    doc_id = temp_db.upsert_document("A", "A.md", "c", 1)
+    assert temp_db.get_document("A")["user_edited"] == 0
+    assert temp_db.upsert_document("A", "A.md", "c2", 2, user_edited=1) == doc_id
+    assert temp_db.get_document("A")["user_edited"] == 1
+
+
+def test_v2_database_is_migrated_and_existing_documents_count_as_user_edited(tmp_path):
+    # v2 DB에는 손댄 적이 있는지 기록이 없으므로, 기존 문서는 손댄 것으로 보고 병합 경로를 쓴다.
+    import sqlite3
+    path = str(tmp_path / "v2.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE sources (id INTEGER PRIMARY KEY AUTOINCREMENT, filepath TEXT UNIQUE NOT NULL,
+                              hash TEXT NOT NULL, compiled_at TEXT);
+        CREATE TABLE documents (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT UNIQUE NOT NULL,
+                                filepath TEXT NOT NULL, content TEXT, summary TEXT, mtime INTEGER NOT NULL,
+                                has_conflict INTEGER NOT NULL DEFAULT 0, conflict_reason TEXT,
+                                is_placeholder INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE contributions (source_id INTEGER NOT NULL, document_id INTEGER NOT NULL,
+                                    content TEXT NOT NULL, PRIMARY KEY (source_id, document_id));
+        CREATE TABLE links (source_id INTEGER, target_id INTEGER, PRIMARY KEY (source_id, target_id));
+        INSERT INTO documents (title, filepath, content, mtime) VALUES ('Old', 'Old.md', 'c', 1);
+        PRAGMA user_version = 2;
+    """)
+    conn.commit()
+    conn.close()
+    with WikiDatabase(path) as db:
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.get_document("Old")["user_edited"] == 1
+        db.upsert_document("New", "New.md", "c", 1)
+        assert db.get_document("New")["user_edited"] == 0

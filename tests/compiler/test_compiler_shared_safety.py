@@ -126,3 +126,104 @@ def test_link_already_in_the_page_is_kept_even_if_its_target_does_not_exist(ws):
     assert ws.compiler(llm).compile_source("b.txt")
     assert "[[내가_쓸_문서]]" in read_wiki_file(_path(ws, "RAG")).body
     assert ws.db.get_document("내가_쓸_문서")["is_placeholder"] == 1
+
+
+# ---- 4. 혼자 기여했고 사용자가 손댄 적 없는 문서는 새 내용만으로 다시 쓴다 ----
+
+def _current_body_in(user: str) -> bool:
+    return "## 현재 본문" in user
+
+
+def test_sole_untouched_document_is_rebuilt_from_new_content_only(ws):
+    ws.write("a.txt", "v1")
+    assert ws.compiler(FakeLLM([plan(("청킹", "겹침은 10~20%")), merged("# 청킹\n\n겹침은 10~20%")])).compile_source("a.txt")
+    ws.write("a.txt", "v2")
+    llm = FakeLLM([plan(("청킹", "겹침은 30%")), merged("# 청킹\n\n겹침은 30%")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    user = _merge_users(llm)[0]
+    assert not _current_body_in(user) and "걷어낼 내용" not in user and "10~20%" not in user
+    assert read_wiki_file(_path(ws, "청킹")).body == "# 청킹\n\n겹침은 30%"
+    sid = ws.db.get_source_id("a.txt")
+    assert ws.db.get_contributions_for_source(sid) == {"청킹": "겹침은 30%"}
+
+
+def test_document_the_user_once_edited_is_merged_not_rebuilt_even_after_a_merge(ws):
+    # 사용자가 덧붙인 문장은 한 번 병합되면 DB 본문과 같아져 '직접 고친 문서'로 보이지 않는다.
+    # 그래도 새 내용만으로 다시 쓰면 그 문장이 사라지므로, 손댄 적 있는 문서는 계속 병합한다.
+    ws.write("a.txt", "v1")
+    assert ws.compiler(FakeLLM([plan(("EMB", "e1")), merged("# EMB\n\ne1")])).compile_source("a.txt")
+    f = read_wiki_file(_path(ws, "EMB"))
+    write_wiki_file(_path(ws, "EMB"), f.frontmatter, f.body + "\n\nUSER_LINE")
+    ws.write("a.txt", "v2")
+    assert ws.compiler(FakeLLM([plan(("EMB", "e2")), merged("# EMB\n\ne2\n\nUSER_LINE")])).compile_source("a.txt")
+    assert ws.db.get_document("EMB")["user_edited"] == 1
+
+    ws.write("a.txt", "v3")
+    llm = FakeLLM([plan(("EMB", "e3")), merged("# EMB\n\ne3\n\nUSER_LINE")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    user = _merge_users(llm)[0]
+    assert _current_body_in(user) and "USER_LINE" in user and "걷어낼 내용" in user
+    assert "USER_LINE" in read_wiki_file(_path(ws, "EMB")).body
+
+
+def test_shared_document_is_merged_not_rebuilt(ws):
+    _shared(ws)
+    ws.write("a.txt", "a2")
+    llm = FakeLLM([plan(("RAG", "A2_CONTRIB")), merged("# RAG\n\nA2_CONTRIB\n\nB_CONTRIB")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert _current_body_in(_merge_users(llm)[0])
+
+
+# ---- 5. 걷어낼 문장이 결과에 그대로 남으면 거부하고, 재시도에는 거부 이유를 알려 준다 ----
+
+OLD = "이웃한 청크끼리 10~20% 정도 겹치게 한다."
+NEW = "이웃한 청크끼리 30% 정도 겹치게 한다."
+SAME = "청킹은 검색 품질을 좌우한다."
+
+
+def _shared_chunking(ws: Any) -> None:
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("청킹", f"{SAME} {OLD}")), merged(f"# 청킹\n\n{SAME} {OLD}")])).compile_source("a.txt")
+    ws.write("b.txt", "b")
+    llm = FakeLLM([plan(("청킹", "B_CONTRIB 문장입니다.")), merged(f"# 청킹\n\n{SAME} {OLD}\n\nB_CONTRIB 문장입니다.")])
+    assert ws.compiler(llm).compile_source("b.txt")
+
+
+def test_leftover_retracted_sentence_is_rejected_and_retry_gets_the_reason(ws):
+    _shared_chunking(ws)
+    ws.write("a.txt", "a2")
+    bad = merged(f"# 청킹\n\n{SAME} {NEW}\n\n{OLD}\n\nB_CONTRIB 문장입니다.", conflict=True, reason="30%와 10~20%")
+    good = merged(f"# 청킹\n\n{SAME} {NEW}\n\nB_CONTRIB 문장입니다.")
+    llm = FakeLLM([plan(("청킹", f"{SAME} {NEW}")), bad, good])
+    assert ws.compiler(llm).compile_source("a.txt")
+    users = _merge_users(llm)
+    assert len(users) == 2
+    assert "이전 응답이 거부된 이유" not in users[0]
+    assert "이전 응답이 거부된 이유" in users[1] and OLD in users[1].split("이전 응답이 거부된 이유", 1)[1]
+    doc = read_wiki_file(_path(ws, "청킹"))
+    assert OLD not in doc.body and NEW in doc.body and SAME in doc.body
+    assert ws.db.get_document("청킹")["has_conflict"] == 0
+
+
+def test_leftover_retracted_sentence_fails_the_source_after_all_attempts(ws, capsys):
+    _shared_chunking(ws)
+    before = _bytes(_path(ws, "청킹"))
+    ws.write("a.txt", "a2")
+    bad = merged(f"# 청킹\n\n{SAME} {NEW}\n\n{OLD}\n\nB_CONTRIB 문장입니다.")
+    llm = FakeLLM([plan(("청킹", f"{SAME} {NEW}"))] + [bad] * 3)
+    capsys.readouterr()
+    assert ws.compiler(llm).compile_source("a.txt") is False
+    assert _bytes(_path(ws, "청킹")) == before
+    assert "그대로 남아" in capsys.readouterr().err
+
+
+def test_sentence_also_contributed_by_another_source_may_stay(ws):
+    # 걷어낼 문장을 다른 원본도 기여했다면 남아 있어야 한다.
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("청킹", f"{OLD}")), merged(f"# 청킹\n\n{OLD}")])).compile_source("a.txt")
+    ws.write("b.txt", "b")
+    assert ws.compiler(FakeLLM([plan(("청킹", f"{OLD}")), merged(f"# 청킹\n\n{OLD}")])).compile_source("b.txt")
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    llm = FakeLLM([merged(f"# 청킹\n\n{OLD}")])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 1

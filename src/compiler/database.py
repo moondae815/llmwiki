@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class SchemaVersionError(RuntimeError):
@@ -15,7 +15,7 @@ class WikiDatabase:
     """위키 메타데이터(원본, 문서, 기여분, 링크)를 저장하는 SQLite 래퍼."""
 
     def __init__(self, db_path: str) -> None:
-        """DB를 열고 스키마 v2를 보장한다.
+        """DB를 열고 현재 스키마를 보장한다(v2 DB는 v3으로 올린다).
 
         Args:
             db_path: SQLite 파일 경로. 상위 디렉터리는 필요하면 생성한다.
@@ -76,6 +76,9 @@ class WikiDatabase:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'"
         ).fetchone()
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if has_documents and version == 2:
+            self._migrate_v2_to_v3()
+            return
         if has_documents and version != SCHEMA_VERSION:
             raise SchemaVersionError(
                 f"DB 스키마 버전({version})이 현재 버전({SCHEMA_VERSION})과 다릅니다. "
@@ -99,7 +102,8 @@ class WikiDatabase:
                 mtime INTEGER NOT NULL,
                 has_conflict INTEGER NOT NULL DEFAULT 0,
                 conflict_reason TEXT,
-                is_placeholder INTEGER NOT NULL DEFAULT 0
+                is_placeholder INTEGER NOT NULL DEFAULT 0,
+                user_edited INTEGER NOT NULL DEFAULT 0
             )""",
             """CREATE TABLE IF NOT EXISTS contributions (
                 source_id INTEGER NOT NULL,
@@ -121,6 +125,21 @@ class WikiDatabase:
             self.conn.execute(stmt)
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self.conn.commit()
+
+    def _migrate_v2_to_v3(self) -> None:
+        """v2 DB에 `documents.user_edited` 열을 추가한다.
+
+        v2에는 사용자가 문서에 손댄 적이 있는지 기록이 없으므로, 기존 문서는 모두 손댄 것으로
+        표시한다(새 내용만으로 다시 쓰지 않고 병합하게 되어 사용자 글을 잃지 않는다).
+        """
+        try:
+            self.conn.execute("ALTER TABLE documents ADD COLUMN user_edited INTEGER NOT NULL DEFAULT 0")
+            self.conn.execute("UPDATE documents SET user_edited = 1")
+            self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
 
     # ---- 원본 ----
 
@@ -186,6 +205,7 @@ class WikiDatabase:
         has_conflict: int = 0,
         conflict_reason: Optional[str] = None,
         is_placeholder: int = 0,
+        user_edited: int = 0,
     ) -> int:
         """문서를 제목 기준으로 추가하거나 갱신한다.
 
@@ -198,6 +218,8 @@ class WikiDatabase:
             has_conflict: 모순 플래그(0/1).
             conflict_reason: 모순 사유.
             is_placeholder: 자리표시 문서 여부(0/1).
+            user_edited: 사용자가 이 문서에 손댄 적이 있는지(0/1). 한 번이라도 직접 고친 본문에서
+                병합된 문서는 1로 두어, 이후에도 새 내용만으로 다시 쓰지 않고 병합하게 한다.
 
         Returns:
             문서 id.
@@ -207,8 +229,8 @@ class WikiDatabase:
                 """
                 INSERT INTO documents
                     (title, filepath, content, summary, mtime,
-                     has_conflict, conflict_reason, is_placeholder)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     has_conflict, conflict_reason, is_placeholder, user_edited)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(title) DO UPDATE SET
                     filepath=excluded.filepath,
                     content=excluded.content,
@@ -216,11 +238,12 @@ class WikiDatabase:
                     mtime=excluded.mtime,
                     has_conflict=excluded.has_conflict,
                     conflict_reason=excluded.conflict_reason,
-                    is_placeholder=excluded.is_placeholder
+                    is_placeholder=excluded.is_placeholder,
+                    user_edited=excluded.user_edited
                 RETURNING id
                 """,
                 (title, filepath, content, summary, mtime,
-                 has_conflict, conflict_reason, is_placeholder),
+                 has_conflict, conflict_reason, is_placeholder, user_edited),
             ).fetchall()
             return int(rows[0]["id"])
 

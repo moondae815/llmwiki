@@ -199,11 +199,13 @@ def test_modified_source_revises_retracts_and_creates(ws):       # 시나리오 
     llm = FakeLLM([plan(("A", "a2"), ("C", "c1")), merged("# A\n\na2"), merged("# C\n\nc1"), merged("# B\n\nc만")])
     c = ws.compiler(llm)
     assert c.compile_source("a.txt") is True
-    # 병합 호출 3회, 순서: A(retract+add) → C(add만) → B(retract만)
+    # 병합 호출 3회, 순서: A(새 내용만으로 다시 씀) → C(add만) → B(retract만)
+    # A는 a.txt만 기여했고 사용자가 손댄 적이 없으므로 옛 본문·걷어낼 내용을 모델에 보여 주지 않는다.
     assert llm.count("wiki_plan") == 1 and llm.count("wiki_merge") == 3
     assert "- A\n- B" in llm.calls[0]["user"]  # 이전 기여 제목이 계획 입력에 들어간다
     a_call, c_call, b_call = (call["user"] for call in llm.calls[1:])
-    assert "## 문서 제목\nA" in a_call and "## 걷어낼 내용\na1" in a_call and "## 새로 반영할 내용\na2" in a_call
+    assert "## 문서 제목\nA" in a_call and "## 새로 반영할 내용\na2" in a_call
+    assert "## 걷어낼 내용" not in a_call and "## 현재 본문" not in a_call and "a1" not in a_call
     assert "## 문서 제목\nC" in c_call and "## 걷어낼 내용" not in c_call and "## 새로 반영할 내용\nc1" in c_call
     assert "## 문서 제목\nB" in b_call and "## 걷어낼 내용\nb1" in b_call and "## 새로 반영할 내용" not in b_call
     assert ws.db.get_contributions_for_source(sid_a) == {"A": "a2", "C": "c1"}
@@ -246,7 +248,8 @@ def test_cap_keeps_previous_documents_first(ws, capsys):         # 시나리오 
     llm = FakeLLM([plan(("A", "a"), ("B", "b"), ("Z", "z2")), merged("# A\n\na"), merged("# Z\n\nz2")])
     assert ws.compiler(llm, max_documents_per_source=2).compile_source("a.txt") is True
     assert sorted(ws.db.get_contributions_for_source(sid)) == ["A", "Z"] and "B" in capsys.readouterr().err
-    assert "## 걷어낼 내용\nz" in llm.calls[2]["user"]
+    z_call = llm.calls[2]["user"]   # Z도 혼자 기여한 문서라 새 내용만으로 다시 쓴다
+    assert "## 문서 제목\nZ" in z_call and "## 새로 반영할 내용\nz2" in z_call and "## 걷어낼 내용" not in z_call
     assert ws.db.get_contributions_for_source(sid)["Z"] == "z2"
 
 
