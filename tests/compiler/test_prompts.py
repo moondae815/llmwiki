@@ -79,3 +79,9 @@ def test_plan_prompt_asks_for_standalone_topics_not_one_document_per_heading() -
     assert "소제목마다 문서를 만들지" in system
     assert "'구성'" in system and "'개요'" in system   # 혼자서는 뜻이 통하지 않는 제목 금지
     assert "문서 제목과 같은 소제목" in system
+
+
+def test_plan_prompt_gives_existing_catalog_documents_priority_over_keeping_sections_together() -> None:
+    # 같은 주제의 주장이 한 문서에 모여야 모순을 찾을 수 있다.
+    system, _ = build_plan_prompt("SRC", [], [], 8)
+    assert "우선" in system and "하위 소제목이더라도" in system
