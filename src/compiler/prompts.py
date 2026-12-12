@@ -119,6 +119,7 @@ def build_merge_prompt(
     retract: str | None,
     add: str | None,
     current_conflict_reason: str | None,
+    link_titles: list[str] | None = None,
 ) -> tuple[str, str]:
     """병합 단계의 (system, user) 프롬프트를 만든다.
 
@@ -128,6 +129,7 @@ def build_merge_prompt(
         retract: 걷어낼 내용(없으면 None).
         add: 새로 반영할 내용(없으면 None).
         current_conflict_reason: 현재 기록된 모순 사유(없으면 None).
+        link_titles: 본문에서 `[[제목]]`으로 링크할 수 있는 다른 문서 제목들(없으면 None 또는 빈 목록).
 
     Returns:
         (system, user) 문자열 튜플. 주어지지 않은 섹션은 user에 나타나지 않는다.
@@ -139,16 +141,22 @@ def build_merge_prompt(
         "- 현재 본문의 내용을 잃지 않습니다.\n"
         "- '걷어낼 내용'이 주어지면, 그 내용에만 근거한 서술을 문서에서 제거합니다.\n"
         "- 걷어낸 뒤 제목 외에 남는 내용이 없으면 `body`를 빈 문자열로 응답합니다.\n"
-        "- 다른 문서를 언급할 때는 `[[제목]]` 형식을 사용합니다.\n"
+        "- 본문에서 '링크할 수 있는 다른 문서 제목'에 있는 주제를 언급하면, 그 문서에서 처음 언급하는 곳을 "
+        "`[[제목]]` 형식의 링크로 씁니다. 제목은 목록에 적힌 그대로(밑줄 포함) 쓰고, "
+        "이 문서 자신의 제목은 링크하지 않습니다.\n"
+        "- 새로 반영할 내용의 소제목(`##`)과 목록 구조를 유지하고, 문단 하나로 합치지 않습니다.\n"
         "- 서로 모순되는 주장은 지우지 말고 둘 다 남깁니다. "
         "문서 전체에 모순이 남아 있으면 `conflict_detected`를 true로 하고 `conflict_reason`에 사유를 적습니다. "
         "모순이 없으면 false와 빈 문자열을 씁니다.\n"
-        "- `summary`는 한두 문장으로 씁니다.\n"
+        "- `summary`는 이 문서가 다루는 내용을 한두 문장으로 요약합니다. "
+        "'반영했습니다'처럼 편집 작업을 설명하는 문장은 쓰지 않습니다.\n"
         "- 현재 본문(없으면 새로 반영할 내용)이 쓰인 언어로 작성합니다.\n"
         "- 반드시 아래 JSON 스키마를 따르는 JSON 객체 하나만 출력합니다.\n\n"
         f"JSON 스키마:\n{_schema_text(MergeResult)}"
     )
     parts = [f"## 문서 제목\n{title}"]
+    if link_titles:
+        parts.append("## 링크할 수 있는 다른 문서 제목\n" + "\n".join(f"- {t}" for t in link_titles))
     if current_body:
         parts.append(f"## 현재 본문\n{current_body}")
     if current_conflict_reason:

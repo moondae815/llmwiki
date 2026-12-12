@@ -303,13 +303,19 @@ class KnowledgeCompiler:
         new_titles = {title for title, _ in planned}
         tasks += [self._decide_old_only(source_key, title, old[title])
                   for title in sorted(old) if title not in new_titles]
+        # 병합 호출에 알려 줄 링크 대상: 기존 문서 + 이 원본이 함께 다루는 문서(지울 문서는 제외).
+        deleting = {task.title for task in tasks if task.op is DocOp.DELETE}
+        linkable = sorted(
+            ({item["title"] for item in self.db.list_catalog()}
+             | {task.title for task in tasks}) - deleting
+        )
         merged: list[_MergedDoc] = []
         deletions: list[_DocTask] = []
         for task in tasks:
             if task.op is DocOp.DELETE:
                 deletions.append(task)
                 continue
-            m = self._merge(task)
+            m = self._merge(task, [t for t in linkable if t != task.title])
             if m is None:
                 task.rebuild = True
                 deletions.append(task)
@@ -503,11 +509,12 @@ class KnowledgeCompiler:
         """`#`으로 시작하는 줄과 빈 줄을 빼면 남는 내용이 없는지 확인한다."""
         return all(not line.strip() or line.strip().startswith("#") for line in body.splitlines())
 
-    def _merge(self, task: _DocTask) -> _MergedDoc | None:
+    def _merge(self, task: _DocTask, link_titles: list[str]) -> _MergedDoc | None:
         """병합 호출로 문서 하나의 새 본문을 만든다.
 
         Args:
             task: 병합 작업.
+            link_titles: 본문에서 링크할 수 있는 다른 문서 제목들.
 
         Returns:
             병합 결과. 직접 고치지 않은 공유 문서에서 모든 시도가 다른 원본의 내용을
@@ -517,7 +524,8 @@ class KnowledgeCompiler:
             SourceCompileError: 그 밖의 이유로 모든 시도가 실패했을 때.
         """
         system, user = build_merge_prompt(
-            task.title, task.current_body, task.retract, task.add, task.current_conflict_reason
+            task.title, task.current_body, task.retract, task.add, task.current_conflict_reason,
+            link_titles,
         )
         try:
             result = self._call_llm(

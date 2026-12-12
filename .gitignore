@@ -30,3 +30,6 @@ __pycache__/
 # Notebooks & Miscellaneous
 .ipynb_checkpoints/
 .mypy_cache/
+
+# 실제 모델 시험용 폴더 (결과물과 설정)
+trial/

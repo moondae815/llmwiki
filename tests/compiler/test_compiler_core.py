@@ -241,3 +241,18 @@ def test_file_write_failure_rolls_back_db(ws, monkeypatch):
     assert ws.compiler(llm).compile_source("a.txt") is False
     assert ws.db.get_document("A") is None and ws.db.get_document("Ghost") is None
     assert ws.db.get_source_hash("a.txt") is None and ws.db.get_source_id("a.txt") is None
+
+
+def test_merge_prompt_gets_catalog_and_sibling_titles_as_link_targets(ws):
+    # 병합 호출은 링크할 수 있는 제목(기존 문서 + 같은 원본에서 함께 만드는 문서)을 받는다. 자기 제목은 뺀다.
+    ws.write("a.txt", "a 원본")
+    assert ws.compiler(FakeLLM([plan(("기존문서", "x")), merged("# 기존문서\n\nx")])).compile_source("a.txt")
+    ws.write("b.txt", "b 원본")
+    llm = FakeLLM([plan(("RAG", "r"), ("임베딩", "e")),
+                   merged("# RAG\n\nr [[임베딩]]"), merged("# 임베딩\n\ne")])
+    assert ws.compiler(llm).compile_source("b.txt")
+    header = "## 링크할 수 있는 다른 문서 제목"
+    sections = [c["user"].split(header, 1)[1].split("\n## ", 1)[0]
+                for c in llm.calls if c["schema_name"] == "wiki_merge"]
+    assert "- 기존문서" in sections[0] and "- 임베딩" in sections[0] and "- RAG" not in sections[0]
+    assert "- 기존문서" in sections[1] and "- RAG" in sections[1] and "- 임베딩" not in sections[1]
