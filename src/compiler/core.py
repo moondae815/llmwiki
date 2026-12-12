@@ -35,6 +35,40 @@ APPEND_MIN_LENGTH_RATIO = 0.5
 SHARED_MIN_LENGTH_RATIO = 0.3
 MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
+_WIKILINK = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]*))?\]\]")
+
+
+def _plain(text: str) -> str:
+    """문장 비교용으로 글을 정규화한다: 위키링크는 표시 글자만 남기고, 밑줄과 공백 차이를 없앤다.
+
+    Args:
+        text: 정규화할 글.
+
+    Returns:
+        링크 문법·밑줄·연속 공백을 없앤 한 줄짜리 글.
+    """
+    text = _WIKILINK.sub(lambda m: m.group(2) or m.group(1), text)
+    return " ".join(text.replace("_", " ").split())
+
+
+def _sentences(text: str) -> list[str]:
+    """글에서 비교할 문장들을 뽑는다(제목 줄과 `MIN_LEFTOVER_CHARS`보다 짧은 문장은 뺀다).
+
+    Args:
+        text: 문장을 뽑을 글.
+
+    Returns:
+        `_plain`으로 정규화한 문장 목록.
+    """
+    found: list[str] = []
+    for line in text.split("\n"):
+        if line.lstrip().startswith("#"):
+            continue
+        for sentence in _SENTENCE_END.split(line):
+            sentence = _plain(sentence)
+            if len(sentence) >= MIN_LEFTOVER_CHARS:
+                found.append(sentence)
+    return found
 # 파일이 없을 때의 지문 값(SHA-256 16진수와 겹치지 않는다).
 MISSING_FINGERPRINT = "missing"
 
@@ -508,17 +542,15 @@ class KnowledgeCompiler:
         return os.path.exists(wiki_path(self.wiki_dir, title))
 
     def _other_contents(self, task: _DocTask, source_key: str) -> list[str]:
-        """개정·철회 병합에 '반드시 유지'로 알려 줄 다른 원본들의 기여분을 구한다.
+        """병합 호출에 '반드시 유지'로 알려 줄 다른 원본들의 기여분을 구한다(추가·개정·철회 모두).
 
         Args:
             task: 문서 작업.
             source_key: 제외할 원본 키.
 
         Returns:
-            다른 원본들의 기여분 목록. 개정·철회가 아니거나 문서 행이 없으면 빈 목록.
+            다른 원본들의 기여분 목록. 문서 행이 없으면 빈 목록.
         """
-        if task.op not in (DocOp.REVISE, DocOp.RETRACT):
-            return []
         row = self.db.get_document(task.title)
         return self.db.list_other_contributions(row["id"], source_key) if row else []
 
@@ -601,6 +633,8 @@ class KnowledgeCompiler:
         - 철회: 빈 본문이 유효하다. 단, 다른 기여 원본이 남은 문서를 사용자가 직접 고쳤다면
           빈 결과는 잘못된 응답이다(명세 5.4절 개정).
         - 추가: 결과가 기존 본문 길이의 `APPEND_MIN_LENGTH_RATIO` 미만이면 잘못된 응답이다.
+        - 모든 병합: 다른 원본이 기여한 문장이 병합 전 본문에 있었는데 결과에서 사라지면 잘못된 응답이다.
+          개정·철회에서 직접 고치지 않은 문서라면 이것도 `_SharedContentLost`로 알린다.
         - 개정·철회: 다른 기여 원본이 있으면 결과가 그 기여분 길이 합의
           `SHARED_MIN_LENGTH_RATIO` 미만일 때 잘못된 응답이다. 직접 고치지 않은 문서라면
           `_SharedContentLost`로 알려, 끝내 실패했을 때 문서를 다시 만들 수 있게 한다.
@@ -655,6 +689,16 @@ class KnowledgeCompiler:
                 f"문서에 다른 원본({', '.join(task.others)})의 내용을 직접 보충하거나, "
                 f"그 원본 파일을 수정해 다시 컴파일되게 한 뒤 다시 실행하세요."
             )
+        lost = KnowledgeCompiler._lost_kept(task, body)
+        if lost:
+            detail = (
+                f"다른 원본이 기여한 다음 문장이 결과에서 사라졌습니다: '{lost}'. "
+                "이 문장은 다른 원본의 내용이므로 고치거나 지우지 말고 그대로 남겨야 합니다. "
+                "새 내용과 모순되면 둘 다 남기고 모순으로 표시하세요."
+            )
+            if task.op in (DocOp.REVISE, DocOp.RETRACT) and not task.edited:
+                raise _SharedContentLost(detail)
+            raise _InvalidResponse(detail)
         return result
 
     @staticmethod
@@ -663,7 +707,8 @@ class KnowledgeCompiler:
 
         '걷어낼 내용'의 문장 가운데 새로 반영할 내용에도, 다른 원본의 기여분에도 없는 것이
         결과 본문에 그대로 있으면 걷어내기가 이루어지지 않은 것이다. 공백 차이는 무시하고,
-        제목 줄과 `MIN_LEFTOVER_CHARS`보다 짧은 문장은 검사하지 않는다. 다른 말로 바꿔 남긴 것은 잡지 못한다.
+        링크 문법의 차이도 무시한다. 제목 줄과 `MIN_LEFTOVER_CHARS`보다 짧은 문장은 검사하지 않는다.
+        다른 말로 바꿔 남긴 것은 잡지 못한다.
 
         Args:
             task: 병합 작업(개정·철회일 때만 검사한다).
@@ -674,18 +719,35 @@ class KnowledgeCompiler:
         """
         if task.op not in (DocOp.REVISE, DocOp.RETRACT) or not task.retract:
             return None
+        keep = _plain("\n".join([task.add or "", *task.other_contents]))
+        result = _plain(body)
+        for sentence in _sentences(task.retract):
+            if sentence not in keep and sentence in result:
+                return sentence
+        return None
 
-        def flat(text: str) -> str:
-            return " ".join(text.split())
+    @staticmethod
+    def _lost_kept(task: _DocTask, body: str) -> str | None:
+        """다른 원본이 기여한 문장이 병합 결과에서 사라졌는지 찾는다.
 
-        keep = flat("\n".join([task.add or "", *task.other_contents]))
-        result = flat(body)
-        for line in task.retract.split("\n"):
-            if line.lstrip().startswith("#"):
-                continue
-            for sentence in _SENTENCE_END.split(line):
-                sentence = flat(sentence)
-                if len(sentence) >= MIN_LEFTOVER_CHARS and sentence not in keep and sentence in result:
+        다른 원본들의 기여분 문장 가운데 병합 전 본문에 글자 그대로 있던 것은 결과에도
+        그대로 있어야 한다. 링크가 걸리거나 풀린 것, 공백 차이는 같은 문장으로 본다.
+        병합 전 본문에 없던 문장(사용자가 직접 지웠거나 고쳐 쓴 것)은 요구하지 않는다.
+
+        Args:
+            task: 병합 작업.
+            body: 정규화된 병합 결과 본문.
+
+        Returns:
+            사라진 첫 문장. 없으면 None.
+        """
+        if not task.other_contents or not task.current_body:
+            return None
+        before = _plain(task.current_body)
+        result = _plain(body)
+        for content in task.other_contents:
+            for sentence in _sentences(content):
+                if sentence in before and sentence not in result:
                     return sentence
         return None
 

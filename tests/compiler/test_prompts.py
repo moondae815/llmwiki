@@ -87,6 +87,12 @@ def test_plan_prompt_gives_existing_catalog_documents_priority_over_keeping_sect
     assert "우선" in system and "하위 소제목이더라도" in system
 
 
+def test_merge_prompt_says_other_sources_sentences_are_not_rewritten() -> None:
+    """다른 원본의 서술은 새 내용과 모순되어도 바꿔 쓰지 않는다는 규칙이 있다."""
+    system, _ = build_merge_prompt("A", "CUR", None, "NEW", None, None, ["OTHER"])
+    assert "바꿔 쓰지 말고" in system and "그대로 둔 채" in system
+
+
 def test_merge_prompt_forbids_links_from_merely_related_words() -> None:
     """표현이 그 문서의 주제 자체가 아니면(단지 관련된 낱말이면) 링크하지 않는다는 규칙이 있다."""
     system, _ = build_merge_prompt("A", None, None, "NEW_PART", None, ["B"])

@@ -65,7 +65,7 @@ def _shared(ws: Any) -> None:
     ws.write("b.txt", "b")
     llm = FakeLLM([plan(("RAG", "B_CONTRIB")), merged("# RAG\n\nA_CONTRIB\n\nB_CONTRIB")])
     assert ws.compiler(llm).compile_source("b.txt")
-    assert KEEP_HEADER not in _merge_users(llm)[0]          # 추가(APPEND)에는 넣지 않는다
+    assert "A_CONTRIB" in _keep_section(_merge_users(llm)[0])   # 추가(APPEND)에도 알려 준다
 
 
 def test_revise_prompt_lists_other_sources_contributions(ws):
@@ -227,3 +227,77 @@ def test_sentence_also_contributed_by_another_source_may_stay(ws):
     llm = FakeLLM([merged(f"# 청킹\n\n{OLD}")])
     assert ws.compiler(llm).remove_source("a.txt") is True
     assert llm.count("wiki_merge") == 1
+
+
+# ---- 6. 다른 원본이 기여한 문장이 병합 결과에서 사라지면 거부한다 ----
+
+A_SENT = "청크는 200~300 토큰 정도로 작게 나누는 것이 좋다."
+B_SENT = "청크는 800~1000 토큰 정도로 크게 잡는 것이 좋다."
+
+
+def _a_only(ws: Any) -> None:
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("청크_크기", A_SENT)), merged(f"# 청크 크기\n\n{A_SENT}")])).compile_source("a.txt")
+
+
+def test_append_that_drops_another_sources_sentence_is_rejected_and_retried(ws):
+    _a_only(ws)
+    ws.write("b.txt", "b")
+    bad = merged(f"# 청크 크기\n\n{B_SENT}")
+    good = merged(f"# 청크 크기\n\n{A_SENT}\n\n{B_SENT}", conflict=True, reason="크기 주장이 다름")
+    llm = FakeLLM([plan(("청크_크기", B_SENT)), bad, good])
+    assert ws.compiler(llm).compile_source("b.txt")
+    users = _merge_users(llm)
+    assert len(users) == 2
+    assert A_SENT in users[1].split("이전 응답이 거부된 이유", 1)[1]
+    body = read_wiki_file(_path(ws, "청크_크기")).body
+    assert A_SENT in body and B_SENT in body
+    assert ws.db.get_document("청크_크기")["has_conflict"] == 1
+
+
+def test_append_that_keeps_dropping_another_sources_sentence_fails_the_source(ws, capsys):
+    _a_only(ws)
+    before = _bytes(_path(ws, "청크_크기"))
+    ws.write("b.txt", "b")
+    llm = FakeLLM([plan(("청크_크기", B_SENT))] + [merged(f"# 청크 크기\n\n{B_SENT}")] * 3)
+    capsys.readouterr()
+    assert ws.compiler(llm).compile_source("b.txt") is False
+    assert _bytes(_path(ws, "청크_크기")) == before
+    assert ws.db.get_source_hash("b.txt") is None
+    assert "사라졌습니다" in capsys.readouterr().err
+
+
+def test_kept_sentence_may_gain_a_link(ws):
+    # 다른 원본의 문장에 링크만 걸린 것은 문장이 사라진 것이 아니다.
+    ws.write("t.txt", "t")
+    assert ws.compiler(FakeLLM([plan(("토큰", "토큰 설명 문장입니다.")), merged("# 토큰\n\n토큰 설명 문장입니다.")])).compile_source("t.txt")
+    _a_only(ws)
+    ws.write("b.txt", "b")
+    linked = A_SENT.replace("토큰", "[[토큰]]", 1)
+    llm = FakeLLM([plan(("청크_크기", B_SENT)), merged(f"# 청크 크기\n\n{linked}\n\n{B_SENT}")])
+    assert ws.compiler(llm).compile_source("b.txt")
+    assert llm.count("wiki_merge") == 1
+    assert linked in read_wiki_file(_path(ws, "청크_크기")).body
+
+
+def test_sentence_the_user_removed_by_hand_is_not_demanded_back(ws):
+    _a_only(ws)
+    doc = read_wiki_file(_path(ws, "청크_크기"))
+    write_wiki_file(_path(ws, "청크_크기"), doc.frontmatter, "# 청크 크기\n\n사용자가 고쳐 쓴 문장입니다.")
+    ws.write("b.txt", "b")
+    llm = FakeLLM([plan(("청크_크기", B_SENT)), merged(f"# 청크 크기\n\n사용자가 고쳐 쓴 문장입니다.\n\n{B_SENT}")])
+    assert ws.compiler(llm).compile_source("b.txt")
+    assert llm.count("wiki_merge") == 1
+
+
+def test_revise_that_drops_another_sources_sentence_is_rejected(ws):
+    _a_only(ws)
+    ws.write("b.txt", "b")
+    assert ws.compiler(FakeLLM([plan(("청크_크기", B_SENT)), merged(f"# 청크 크기\n\n{A_SENT}\n\n{B_SENT}")])).compile_source("b.txt")
+    ws.write("b.txt", "b2")
+    b2 = "청크는 500 토큰 정도가 적당하다는 결론이다."
+    llm = FakeLLM([plan(("청크_크기", b2)), merged(f"# 청크 크기\n\n{b2}"), merged(f"# 청크 크기\n\n{A_SENT}\n\n{b2}")])
+    assert ws.compiler(llm).compile_source("b.txt")
+    assert llm.count("wiki_merge") == 2
+    body = read_wiki_file(_path(ws, "청크_크기")).body
+    assert A_SENT in body and b2 in body and B_SENT not in body
