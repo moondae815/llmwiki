@@ -83,6 +83,69 @@ def wiki_path(wiki_dir: str, title: str) -> str:
     return path
 
 
+_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+
+
+def display_title(title: str) -> str:
+    """정식 제목(파일 이름용, 공백 대신 `_`)을 사람이 읽는 표시 제목으로 바꾼다.
+
+    Args:
+        title: 정식 제목.
+
+    Returns:
+        밑줄을 공백으로 바꾼 제목.
+    """
+    return title.replace("_", " ")
+
+
+def _heading_key(text: str) -> str:
+    """제목 비교용 키: 밑줄·연속 공백·대소문자 차이를 없앤다."""
+    return " ".join(text.replace("_", " ").split()).casefold()
+
+
+def normalize_headings(title: str, body: str) -> str:
+    """본문의 첫 줄 제목을 표시 제목으로 고정하고, 제목과 같은 소제목을 지운다.
+
+    모델이 첫 줄 제목을 밑줄로도 공백으로도 쓰고, 문서 제목을 소제목으로 한 번 더 넣는 일이 있어
+    결과를 코드로 맞춘다. 코드 블록(```) 안의 줄은 건드리지 않는다.
+
+    Args:
+        title: 문서의 정식 제목.
+        body: 마크다운 본문(줄바꿈은 `\n`).
+
+    Returns:
+        `# 표시 제목`으로 시작하는 본문. 첫 줄에 `#` 제목이 없으면 붙인다. 제목과 같은(밑줄·공백·
+        대소문자 차이 무시) 소제목 줄은 바로 뒤의 빈 줄과 함께 지운다. 내용이 없는 본문은 그대로 반환한다.
+    """
+    if not body.strip():
+        return body
+    lines = body.split("\n")
+    first = next(i for i, line in enumerate(lines) if line.strip())
+    head = _HEADING.match(lines[first])
+    heading_line = f"# {display_title(title)}"
+    if head and head.group(1) == "#":
+        rest = lines[first + 1:]
+    else:
+        rest = ["", *lines[first:]]
+    key = _heading_key(title)
+    kept: list[str] = []
+    in_fence = False
+    skip_blank = False
+    for line in rest:
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        if skip_blank and not line.strip():
+            skip_blank = False
+            continue
+        skip_blank = False
+        match = None if in_fence else _HEADING.match(line)
+        if match and _heading_key(match.group(2)) == key:
+            skip_blank = True
+            continue
+        kept.append(line)
+    return "\n".join([heading_line, *kept])
+
+
 def rewrite_links(body: str, existing_titles: Iterable[str]) -> tuple[str, list[str]]:
     """본문의 위키링크 대상을 정식 제목으로 맞추고 대상 목록을 수집한다.
 

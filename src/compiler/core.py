@@ -19,7 +19,7 @@ from src.compiler.prompts import (
     build_merge_prompt,
     build_plan_prompt,
 )
-from src.compiler.titles import resolve_title, rewrite_links, wiki_path
+from src.compiler.titles import normalize_headings, resolve_title, rewrite_links, wiki_path
 from src.compiler.wiki_files import (
     WikiFile,
     WikiFileError,
@@ -540,7 +540,9 @@ class KnowledgeCompiler:
 
     @staticmethod
     def _check_merge(task: _DocTask, result: MergeResult) -> MergeResult:
-        """병합 응답의 줄바꿈을 정규화하고 추가 검증을 한다(명세 5.3절).
+        """병합 응답의 줄바꿈과 제목 줄을 정규화하고 추가 검증을 한다(명세 5.3절).
+
+        본문 첫 줄은 `# 표시 제목`(밑줄 → 공백)으로 고정하고, 제목과 같은 소제목은 지운다.
 
         - 생성·추가·개정: 제목 줄 외에 내용이 없는 본문은 잘못된 응답이다.
         - 철회: 빈 본문이 유효하다. 단, 다른 기여 원본이 남은 문서를 사용자가 직접 고쳤다면
@@ -556,12 +558,14 @@ class KnowledgeCompiler:
             result: 검증할 병합 응답.
 
         Returns:
-            본문 줄바꿈을 `\\n`으로 정규화한 병합 응답.
+            본문 줄바꿈과 제목 줄을 정규화한 병합 응답.
 
         Raises:
             _InvalidResponse: 검증에 실패했을 때(재시도 대상).
         """
-        result = result.model_copy(update={"body": normalize_newlines(result.body)})
+        result = result.model_copy(
+            update={"body": normalize_headings(task.title, normalize_newlines(result.body))}
+        )
         body = result.body
         empty = KnowledgeCompiler._is_empty_body(body)
         if task.op is DocOp.RETRACT:

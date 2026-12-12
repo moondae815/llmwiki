@@ -69,3 +69,35 @@ def test_normalize_title_rejects_device_names_with_suffix(raw):
 ])
 def test_normalize_title_accepts_lookalikes(raw, expected):
     assert normalize_title(raw) == expected
+
+
+def test_display_title_replaces_underscores():
+    from src.compiler.titles import display_title
+    assert display_title("벡터_데이터베이스") == "벡터 데이터베이스"
+    assert display_title("RAG") == "RAG"
+
+
+@pytest.mark.parametrize("body, expected", [
+    # 첫 줄 제목은 항상 표시 제목으로 맞춘다
+    ("# 벡터_데이터베이스\n\n본문", "# 벡터 데이터베이스\n\n본문"),
+    ("# 아무 제목\n본문", "# 벡터 데이터베이스\n본문"),
+    # 첫 줄 제목이 없으면 붙인다
+    ("본문만 있음", "# 벡터 데이터베이스\n\n본문만 있음"),
+    ("## 색인\n\n본문", "# 벡터 데이터베이스\n\n## 색인\n\n본문"),
+    # 제목과 같은 소제목은 지운다(밑줄·공백·대소문자 차이 무시)
+    ("# 벡터_데이터베이스\n\n## 벡터 데이터베이스\n\n본문", "# 벡터 데이터베이스\n\n본문"),
+    ("# x\n\n앞\n\n## 벡터_데이터베이스\n\n뒤\n\n## 색인\n\n끝", "# 벡터 데이터베이스\n\n앞\n\n뒤\n\n## 색인\n\n끝"),
+    # 빈 본문은 그대로 둔다(철회 결과가 비었다는 뜻)
+    ("", ""),
+    ("  \n", "  \n"),
+])
+def test_normalize_headings(body, expected):
+    from src.compiler.titles import normalize_headings
+    assert normalize_headings("벡터_데이터베이스", body) == expected
+
+
+def test_normalize_headings_is_idempotent():
+    from src.compiler.titles import normalize_headings
+    once = normalize_headings("청크_크기", "# 청크 크기\n\n작게\n\n## 청크 크기\n\n크게")
+    assert once == "# 청크 크기\n\n작게\n\n크게"
+    assert normalize_headings("청크_크기", once) == once

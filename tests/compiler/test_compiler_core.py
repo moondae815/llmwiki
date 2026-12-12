@@ -256,3 +256,15 @@ def test_merge_prompt_gets_catalog_and_sibling_titles_as_link_targets(ws):
                 for c in llm.calls if c["schema_name"] == "wiki_merge"]
     assert "- 기존문서" in sections[0] and "- 임베딩" in sections[0] and "- RAG" not in sections[0]
     assert "- 기존문서" in sections[1] and "- RAG" in sections[1] and "- 임베딩" not in sections[1]
+
+
+def test_first_heading_is_fixed_to_display_title_and_duplicate_heading_removed(ws):
+    # 모델이 첫 줄 제목을 어떻게 쓰든 파일·DB에는 표시 제목(밑줄 → 공백)으로 들어가고,
+    # 제목과 같은 소제목은 빠진다.
+    ws.write("a.txt", "a 원본")
+    llm = FakeLLM([plan(("벡터_데이터베이스", "v")),
+                   merged("# 벡터_데이터베이스\n\n## 벡터 데이터베이스\n\n저장소다.")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    expected = "# 벡터 데이터베이스\n\n저장소다."
+    assert read_wiki_file(os.path.join(ws.wiki_dir, "벡터_데이터베이스.md")).body == expected
+    assert ws.db.get_document("벡터_데이터베이스")["content"] == expected
