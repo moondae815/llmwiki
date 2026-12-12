@@ -131,6 +131,7 @@ def build_merge_prompt(
     add: str | None,
     current_conflict_reason: str | None,
     link_titles: list[str] | None = None,
+    keep_contents: list[str] | None = None,
 ) -> tuple[str, str]:
     """병합 단계의 (system, user) 프롬프트를 만든다.
 
@@ -141,6 +142,8 @@ def build_merge_prompt(
         add: 새로 반영할 내용(없으면 None).
         current_conflict_reason: 현재 기록된 모순 사유(없으면 None).
         link_titles: 본문에서 `[[제목]]`으로 링크할 수 있는 다른 문서 제목들(없으면 None 또는 빈 목록).
+        keep_contents: 다른 원본들이 이 문서에 기여한 내용(없으면 None 또는 빈 목록). 걷어내는
+            과정에서 함께 사라지지 않도록 '반드시 유지'할 내용으로 알려 준다.
 
     Returns:
         (system, user) 문자열 튜플. 주어지지 않은 섹션은 user에 나타나지 않는다.
@@ -152,6 +155,8 @@ def build_merge_prompt(
         "문서 제목과 같은 소제목은 넣지 않습니다.\n"
         "- 현재 본문의 내용을 잃지 않습니다.\n"
         "- '걷어낼 내용'이 주어지면, 그 내용에만 근거한 서술을 문서에서 제거합니다.\n"
+        "- '다른 원본이 기여한 내용'이 주어지면, 그 내용에 해당하는 서술은 '걷어낼 내용'과 겹치더라도 "
+        "문서에 반드시 남깁니다. 걷어내는 것은 '걷어낼 내용'에만 근거한 서술뿐입니다.\n"
         "- 걷어낸 뒤 제목 외에 남는 내용이 없으면 `body`를 빈 문자열로 응답합니다.\n"
         "- 본문에서 '링크할 수 있는 다른 문서 제목'에 있는 주제를 언급하면, 그 문서에서 처음 언급하는 곳을 "
         "링크로 씁니다. 문장에 쓰인 표현이 제목과 같으면 `[[제목]]`, 다르면 `[[제목|표현]]` 형식을 써서 "
@@ -176,6 +181,8 @@ def build_merge_prompt(
         parts.append(f"## 현재 본문\n{current_body}")
     if current_conflict_reason:
         parts.append(f"## 현재 기록된 모순 사유\n{current_conflict_reason}")
+    if keep_contents:
+        parts.append("## 다른 원본이 기여한 내용 (반드시 유지)\n" + "\n\n---\n\n".join(keep_contents))
     if retract:
         parts.append(f"## 걷어낼 내용\n{retract}")
     if add:

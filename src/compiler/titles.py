@@ -146,12 +146,16 @@ def normalize_headings(title: str, body: str) -> str:
     return "\n".join([heading_line, *kept])
 
 
-def rewrite_links(body: str, existing_titles: Iterable[str]) -> tuple[str, list[str]]:
+def rewrite_links(
+    body: str, existing_titles: Iterable[str], allowed: Iterable[str] | None = None
+) -> tuple[str, list[str]]:
     """본문의 위키링크 대상을 정식 제목으로 맞추고 대상 목록을 수집한다.
 
     Args:
         body: 마크다운 본문.
         existing_titles: 이미 존재하는 정식 제목들.
+        allowed: 링크를 허용할 정식 제목들. 주어지면 여기에 없는 대상의 링크는 풀어서
+            표시 글자(없으면 대상 글자)만 남기고 목록에도 넣지 않는다. None이면 모두 허용한다.
 
     Returns:
         (고친 본문, 정식 제목 목록 - 등장 순서, 중복 제거). 정규화에 실패한
@@ -159,6 +163,7 @@ def rewrite_links(body: str, existing_titles: Iterable[str]) -> tuple[str, list[
         대소문자만 다르게 여러 번 나오면 처음 나온 표기로 통일한다.
     """
     titles = list(existing_titles)
+    allowed_set = set(allowed) if allowed is not None else None
     targets: list[str] = []
 
     def _replace(match: re.Match[str]) -> str:
@@ -168,6 +173,8 @@ def rewrite_links(body: str, existing_titles: Iterable[str]) -> tuple[str, list[
             canonical = resolve_title(target, [*titles, *targets])
         except InvalidTitleError:
             return match.group(0)
+        if allowed_set is not None and canonical not in allowed_set:
+            return label if sep else target
         if canonical not in targets:
             targets.append(canonical)
         if canonical == target:

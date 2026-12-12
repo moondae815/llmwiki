@@ -26,7 +26,9 @@ def test_one_source_creates_three_documents(ws):          # 명세 시나리오 
     sid = ws.db.get_source_id("note.txt")
     assert ws.db.get_contributions_for_source(sid) == {"AI_Agent": "a", "RAG": "r", "Tool_Use": "t"}
     assert [b["title"] for b in ws.db.get_backlinks(ws.db.get_document("RAG")["id"])] == ["AI_Agent"]
-    assert ws.db.get_document("Planning")["is_placeholder"] == 1
+    # 모델이 지어낸 대상([[Planning]])은 링크를 풀고 글자만 남긴다: 미작성 문서를 만들지 않는다.
+    assert f.body == "# AI Agent\n\n[[RAG]] 와 Planning"
+    assert ws.db.get_document("Planning") is None
     assert not os.path.exists(os.path.join(ws.wiki_dir, "Planning.md"))
     assert ws.db.get_source_hash("note.txt") == calculate_sha256(os.path.join(ws.raw_dir, "note.txt"))
 

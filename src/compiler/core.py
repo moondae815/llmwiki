@@ -168,6 +168,7 @@ class _DocTask:
     Attributes:
         fingerprint: 작업을 결정할 때 읽은 위키 파일의 지문(`file_fingerprint`). 반영 직전에 다시 비교한다.
         other_chars: 이 원본을 뺀 다른 기여 원본들의 저장된 기여분 길이 합.
+        other_contents: 이 원본을 뺀 다른 기여 원본들의 저장된 기여분(병합 호출에 '반드시 유지'로 알린다).
         keep_file: True면 DB 기록만 지우고 파일은 그대로 둔다(직접 고친 문서의 빈 철회 결과).
         rebuild: True면 다른 원본의 내용을 지킬 수 없어 문서를 지우고 기여 원본들을 다시 컴파일한다.
     """
@@ -186,6 +187,7 @@ class _DocTask:
     other_chars: int = 0
     keep_file: bool = False
     rebuild: bool = False
+    other_contents: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -299,7 +301,10 @@ class KnowledgeCompiler:
         재시도 후에도 너무 짧은 결과) 문서를 지우고 다른 기여 원본들을 다시 컴파일되게 한다.
         개정 중이었다면 이 원본도 해시를 비워 다음 실행에서 다시 컴파일한다(명세 5.4절).
         """
-        tasks = [self._decide(source_key, title, content, old.get(title)) for title, content in planned]
+        # 이 원본의 기여분이 이전과 같은 문서는 건드리지 않는다: 병합 호출이 없으면 그 문서의 내용을
+        # 잃을 일도 없다. 파일이 사라졌으면 다시 만들어야 하므로 병합한다.
+        tasks = [self._decide(source_key, title, content, old.get(title))
+                 for title, content in planned if not self._is_unchanged(title, content, old.get(title))]
         new_titles = {title for title, _ in planned}
         tasks += [self._decide_old_only(source_key, title, old[title])
                   for title in sorted(old) if title not in new_titles]
@@ -315,6 +320,7 @@ class KnowledgeCompiler:
             if task.op is DocOp.DELETE:
                 deletions.append(task)
                 continue
+            task.other_contents = self._other_contents(task, source_key)
             m = self._merge(task, [t for t in linkable if t != task.title])
             if m is None:
                 task.rebuild = True
@@ -469,6 +475,36 @@ class KnowledgeCompiler:
                         frontmatter, retract, others, edited, fingerprint=fingerprint,
                         other_chars=self._other_chars(row, source_key))
 
+    def _is_unchanged(self, title: str, content: str, previous: str | None) -> bool:
+        """이 원본이 문서에 반영할 내용이 이전 기여분과 같아 병합할 필요가 없는지 확인한다.
+
+        Args:
+            title: 문서 제목.
+            content: 이번에 반영할 내용.
+            previous: 이 원본의 이전 기여분(없으면 None).
+
+        Returns:
+            공백 차이를 빼고 같고 위키 파일이 디스크에 있으면 True.
+        """
+        if previous is None or " ".join(previous.split()) != " ".join(content.split()):
+            return False
+        return os.path.exists(wiki_path(self.wiki_dir, title))
+
+    def _other_contents(self, task: _DocTask, source_key: str) -> list[str]:
+        """개정·철회 병합에 '반드시 유지'로 알려 줄 다른 원본들의 기여분을 구한다.
+
+        Args:
+            task: 문서 작업.
+            source_key: 제외할 원본 키.
+
+        Returns:
+            다른 원본들의 기여분 목록. 개정·철회가 아니거나 문서 행이 없으면 빈 목록.
+        """
+        if task.op not in (DocOp.REVISE, DocOp.RETRACT):
+            return []
+        row = self.db.get_document(task.title)
+        return self.db.list_other_contributions(row["id"], source_key) if row else []
+
     def _other_chars(self, row: dict[str, Any] | None, source_key: str) -> int:
         """문서에 대한 다른 원본들의 저장된 기여분 길이 합을 구한다.
 
@@ -525,7 +561,7 @@ class KnowledgeCompiler:
         """
         system, user = build_merge_prompt(
             task.title, task.current_body, task.retract, task.add, task.current_conflict_reason,
-            link_titles,
+            link_titles, task.other_contents,
         )
         try:
             result = self._call_llm(
@@ -651,9 +687,14 @@ class KnowledgeCompiler:
         own_titles = [m.task.title for m in merged]
         all_titles = [item["title"] for item in self.db.list_catalog()]
         all_titles += [t for t in own_titles if t not in all_titles]
-        bodies: dict[str, tuple[str, list[str]]] = {
-            m.task.title: rewrite_links(m.result.body.strip(), all_titles) for m in merged
-        }
+        # 링크는 이미 있는 제목(이번에 쓰는 문서 포함)과, 병합 전 본문에 이미 있던 대상(사용자가 직접
+        # 써 둔 링크 등)으로만 허용한다. 모델이 지어낸 대상은 링크를 풀어 미작성 문서가 쌓이지 않게 한다.
+        bodies: dict[str, tuple[str, list[str]]] = {}
+        for m in merged:
+            already = rewrite_links(m.task.current_body or "", all_titles)[1]
+            bodies[m.task.title] = rewrite_links(
+                m.result.body.strip(), all_titles, allowed={*all_titles, *already}
+            )
         now = int(time.time())
 
         with self.db.transaction():
