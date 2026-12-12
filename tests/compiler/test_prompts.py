@@ -85,3 +85,11 @@ def test_plan_prompt_gives_existing_catalog_documents_priority_over_keeping_sect
     # 같은 주제의 주장이 한 문서에 모여야 모순을 찾을 수 있다.
     system, _ = build_plan_prompt("SRC", [], [], 8)
     assert "우선" in system and "하위 소제목이더라도" in system
+
+
+def test_merge_prompt_forbids_links_from_merely_related_words() -> None:
+    """표현이 그 문서의 주제 자체가 아니면(단지 관련된 낱말이면) 링크하지 않는다는 규칙이 있다."""
+    system, _ = build_merge_prompt("A", None, None, "NEW_PART", None, ["B"])
+    assert "주제 자체" in system
+    assert "관련" in system and "링크하지 않습니다" in system
+    assert "[[LLM_위키_패턴|언어 모델]]" in system   # 잘못된 링크의 예
