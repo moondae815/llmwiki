@@ -23,3 +23,20 @@ def test_viewer_renders_compiled_document(ws):
     assert "summary" not in html and "sources" not in html and "콜론 포함" not in html
     assert data["has_conflict"] == 1 and data["conflict_reason"] == "연도가 다름"
     assert [b["title"] for b in data["backlinks"]] == ["B"]
+
+
+def test_labelled_wikilink_keeps_wording_and_links_to_target(ws):
+    """`[[제목|표현]]` 링크는 DB 링크와 백링크로 기록되고, 화면에는 표현만 보이며 대상 문서를 연다."""
+    ws.write("a.txt", "원본")
+    llm = FakeLLM([
+        plan(("청크_크기", "c"), ("겹침", "o")),
+        merged("# 청크_크기\n\n청크 설명"),
+        merged("# 겹침\n\n이웃한 [[청크_크기|청크]]끼리 겹친다"),
+    ])
+    assert ws.compiler(llm).compile_source("a.txt") is True
+    set_dependencies(ws.wiki_dir, ws.db)
+
+    client = TestClient(app)
+    html = client.get("/api/documents/겹침").json()["html_content"]
+    assert "loadDocument('청크_크기')\">청크</a>끼리" in html and "청크_크기|" not in html
+    assert [b["title"] for b in client.get("/api/documents/청크_크기").json()["backlinks"]] == ["겹침"]

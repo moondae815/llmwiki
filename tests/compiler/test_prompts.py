@@ -61,3 +61,14 @@ def test_merge_prompt_rules_cover_links_summary_and_structure() -> None:
     assert "[[제목]]" in system and "링크할 수 있는 다른 문서 제목" in system
     assert "편집 작업" in system          # 요약은 문서 내용을 설명하고 편집 작업을 설명하지 않는다
     assert "소제목" in system and "목록" in system   # 구조를 문단 하나로 합치지 않는다
+
+
+def test_merge_prompt_asks_for_labelled_links_that_keep_the_wording() -> None:
+    system, _ = build_merge_prompt("A", None, None, "NEW_PART", None, ["B"])
+    assert "[[제목|표현]]" in system      # 문장의 표현을 제목으로 바꾸지 않고 표시 글자로 남긴다
+    assert "바꾸지 않습니다" in system
+
+
+def test_plan_prompt_asks_to_keep_source_structure_in_content() -> None:
+    system, _ = build_plan_prompt("SRC", [], [], 8)
+    assert "소제목" in system and "목록" in system and "줄바꿈" in system
