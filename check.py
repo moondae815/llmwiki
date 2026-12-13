@@ -37,8 +37,7 @@ def run(
         종료 코드. 위키 폴더가 있고, 실패한 쌍과 읽지 못한 문서가 없고, 중단되지 않았으면 0, 아니면 1.
     """
     # 잘못된 폴더를 주면 모든 문서를 읽을 수 없어 "모순 없음"으로 보이므로, DB를 건드리기 전에 멈춘다.
-    if not os.path.isdir(wiki_dir):
-        print(f"오류: 위키 폴더가 없습니다: '{wiki_dir}'. 아무것도 변경하지 않았습니다.", file=sys.stderr)
+    if not _wiki_dir_exists(wiki_dir):
         return 1
     checker = CrossChecker(wiki_dir, db, llm_client, settings)
     report = checker.run(recheck=recheck)
@@ -72,6 +71,21 @@ def run(
     return 0 if report.failed == 0 and report.unreadable == 0 and checker.aborted is None else 1
 
 
+def _wiki_dir_exists(wiki_dir: str) -> bool:
+    """위키 폴더가 있는지 확인하고, 없으면 오류를 알린다.
+
+    Args:
+        wiki_dir: 위키 마크다운 폴더 경로.
+
+    Returns:
+        폴더가 있으면 True. 없으면 표준 오류에 안내를 쓰고 False.
+    """
+    if os.path.isdir(wiki_dir):
+        return True
+    print(f"오류: 위키 폴더가 없습니다: '{wiki_dir}'. 아무것도 변경하지 않았습니다.", file=sys.stderr)
+    return False
+
+
 def main() -> None:
     """인자를 해석해 설정·DB·LLM 클라이언트를 준비하고 `run`의 종료 코드로 종료한다."""
     # cp949 같은 콘솔·파이프에서도 문서 본문의 글자 때문에 출력이 멈추지 않게 한다.
@@ -97,6 +111,10 @@ def main() -> None:
             f"오류: 데이터베이스 파일이 없습니다: '{args.db_path}'. 먼저 compile.py를 실행하세요.",
             file=sys.stderr,
         )
+        sys.exit(1)
+
+    # DB를 열면 옛 스키마가 올라가므로, 위키 폴더는 그 전에 확인한다.
+    if not _wiki_dir_exists(args.wiki_dir):
         sys.exit(1)
 
     try:

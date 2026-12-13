@@ -129,7 +129,7 @@ def test_run_recheck_reaches_the_checker(ws, capsys):
 def test_all_printed_text_is_cp949_safe(ws, tmp_path, capsys):
     _chain(ws)
     _run(ws, FakeLLM([HIT, BAD, BAD, BAD, _StatusError(401)]))      # 모순, 실패, 중단
-    _run(ws, FakeLLM([]))                                          # 건너뜀
+    _run(ws, FakeLLM([]))                                          # 건너뜀 1쌍, 나머지는 응답이 없어 실패
     os.remove(_path(ws, "D"))
     _run(ws, FakeLLM([cross()]), max_input_chars=10)               # 읽을 수 없는 문서, 입력 한도
     run(str(tmp_path / "wrong_wiki"), ws.db, FakeLLM([]), CompilerSettings())
@@ -163,6 +163,24 @@ def test_main_refuses_a_missing_wiki_folder_without_creating_it(ws, tmp_path, mo
     assert _main(monkeypatch, ws.db.db_path, missing) == 1
     assert "위키 폴더가 없습니다" in capsys.readouterr().err
     assert not missing.exists()
+
+
+def test_main_with_a_missing_wiki_folder_does_not_upgrade_the_database(tmp_path, monkeypatch, capsys):
+    import sqlite3
+
+    from src.compiler.database import WikiDatabase
+
+    db_path = tmp_path / "wiki.db"
+    WikiDatabase(str(db_path)).close()
+    conn = sqlite3.connect(db_path)  # 스키마 v3 모양으로 되돌린다
+    conn.execute("DROP TABLE cross_checks")
+    conn.execute("PRAGMA user_version = 3")
+    conn.commit()
+    conn.close()
+    before = db_path.read_bytes()
+    assert _main(monkeypatch, db_path, tmp_path / "wrong_wiki") == 1
+    assert "아무것도 변경하지 않았습니다" in capsys.readouterr().err
+    assert db_path.read_bytes() == before
 
 
 def test_main_treats_an_empty_file_as_a_missing_database(tmp_path, monkeypatch, capsys):
