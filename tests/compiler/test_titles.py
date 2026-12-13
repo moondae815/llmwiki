@@ -235,3 +235,48 @@ def test_label_names_title_tolerates_common_endings_and_punctuation() -> None:
     assert not label_names_title("사", "사과", "")
     assert not label_names_title("RAG", "RAGTIME", "")
     assert not label_names_title("청킹", "청킹방식론", "")
+
+
+# ---- 알려진 한계 묶음의 재검토 지적 ----
+
+def test_label_names_title_handles_stacked_endings_joins_and_markup() -> None:
+    from src.compiler.titles import label_names_title
+
+    for label in ["모델에서도", "모델들이", "모델과는", "**모델**", "「모델」", "모델…", "모델·데이터", '"모델"', "모델."]:
+        assert label_names_title("모델", label, ""), label
+    assert label_names_title("RAG", "RAG에서의", "")
+    assert label_names_title("GPT", "GPT-4", "") and label_names_title("GPT-4", "GPT", "")
+    assert label_names_title("BERT", "BERT/GPT", "")
+    assert label_names_title("C", "C 언어", "") and label_names_title("C", "C의", "")
+    assert not label_names_title("이", "이 문서", "")
+    assert not label_names_title("모델", "모델링", "")
+    assert not label_names_title("메모", "메모리", "")
+    assert not label_names_title("RAG", "RAGE", "")
+
+
+def test_new_embeds_are_validated_and_known_embeds_are_left_alone() -> None:
+    from src.compiler.titles import embed_targets, rewrite_links
+
+    body = "그림 ![[그림.png]] 과 ![[Ghost]] 그리고 ![[real]]"
+    assert embed_targets(body) == {"그림.png", "Ghost", "real"}
+    assert embed_targets("`![[x]]` 와 글![[y]]") == set()
+    assert rewrite_links(body, ["Real"], allowed=["Real"], embeds={"그림.png"}) == (
+        "그림 ![[그림.png]] 과 !Ghost 그리고 ![[Real|real]]", ["Real"]
+    )
+    assert rewrite_links(body, ["Real"], allowed=["Real"]) == (body, [])   # 알려 주지 않으면 모두 그대로
+
+
+def test_bang_after_inline_code_is_not_an_embed() -> None:
+    from src.compiler.titles import rewrite_links
+
+    assert rewrite_links("`x`![[Ghost]]", [], allowed=[]) == ("`x`!Ghost", [])
+
+
+def test_indented_and_tabbed_fences_close() -> None:
+    from src.compiler.titles import normalize_headings, rewrite_links
+
+    body = "- 항목\n\n    ```\n    [[a]]\n    ```\n\n뒤의 [[Ghost]]"
+    assert rewrite_links(body, [], allowed=[]) == (body.replace("[[Ghost]]", "Ghost"), [])
+    tabbed = "- 항목\n\n\t```\n\t[[a]]\n\t```\n\n뒤의 [[Ghost]]"
+    assert rewrite_links(tabbed, [], allowed=[]) == (tabbed.replace("[[Ghost]]", "Ghost"), [])
+    assert normalize_headings("X", "# X\n\n    ```\n# X\n    ```\n\n## X\n\n끝") == "# X\n\n    ```\n# X\n    ```\n\n끝"

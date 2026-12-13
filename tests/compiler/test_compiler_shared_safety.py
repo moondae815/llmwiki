@@ -935,3 +935,18 @@ def test_stats_count_a_call_refused_for_the_input_limit(ws):
     stats = compiler.stats
     assert (stats.calls, stats.attempts, stats.failed) == (1, 0, 1)
     assert stats.rejections == {"입력 한도 초과": 1}
+
+
+# ---- 17. 끼워 넣기 문법 (재검토) ----
+
+def test_model_invented_embed_is_unwrapped_but_the_users_embed_stays(ws):
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")])).compile_source("a.txt")
+    wiki_file = read_wiki_file(_path(ws, "X"))
+    write_wiki_file(_path(ws, "X"), wiki_file.frontmatter, f"{wiki_file.body}\n\n![[그림.png]]")
+    ws.write("a.txt", "a2")
+    llm = FakeLLM([plan(("X", SB)), merged(f"# X\n\n{SB}\n\n![[그림.png]]\n\n참고 ![[Ghost]]")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    body = read_wiki_file(_path(ws, "X")).body
+    assert "![[그림.png]]" in body and "[[Ghost]]" not in body and "!Ghost" in body
+    assert ws.db.get_document("Ghost") is None and ws.db.get_document("그림.png") is None

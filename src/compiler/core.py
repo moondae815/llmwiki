@@ -23,6 +23,7 @@ from src.compiler.prompts import (
 from src.compiler.titles import (
     InvalidTitleError,
     display_title,
+    embed_targets,
     label_names_title,
     link_pairs,
     normalize_headings,
@@ -251,7 +252,7 @@ class CompileStats:
         recovered: 한 번 이상 실패한 뒤 재시도로 성공한 호출 수.
         failed: 모든 시도가 실패했거나 입력 한도를 넘어 보내지 못한 호출 수. 공유 문서를 지우고 다시 만들게 된
             병합 호출도 여기에 든다(그 원본의 처리는 성공한다).
-        rejections: 실패한 시도의 이유별 횟수.
+        rejections: 실패한 시도와 입력 한도를 넘어 보내지 못한 호출의 이유별 횟수.
     """
 
     calls: int = 0
@@ -1180,6 +1181,8 @@ class KnowledgeCompiler:
                 keep=lambda title, label, had=had: (
                     (title, label) in had or label_names_title(title, label, target_body(title))
                 ),
+                # 병합 전 본문에 있던 끼워 넣기만 그대로 둔다. 모델이 새로 넣은 `![[...]]`는 링크처럼 검사한다.
+                embeds=embed_targets(before),
             )
         now = int(time.time())
 

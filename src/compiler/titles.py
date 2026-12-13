@@ -7,9 +7,7 @@ from typing import Callable, Iterable
 MAX_TITLE_LENGTH = 100
 _FORBIDDEN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _WHITESPACE = re.compile(r"\s+")
-# 줄 맨 앞이나 공백 뒤의 `!`가 붙은 `![[그림.png]]`는 끼워 넣기(이미지 등)이므로 위키링크로 다루지 않는다.
-# 글자 바로 뒤의 느낌표("중요하다![[문서]]")는 끼워 넣기가 아니다.
-_LINK_PATTERN = re.compile(r"(?<!(?<!\S)!)\[\[([^\]]+)\]\]")
+_LINK_PATTERN = re.compile(r"\[\[([^\]]+)\]\]")
 # 목록 항목 안의 블록은 네 칸 넘게 들여 쓰므로 들여쓰기 깊이는 제한하지 않는다.
 _FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 # 인라인 코드: 같은 개수의 백틱으로 열고 닫는다. 줄을 넘지 않는다(떨어진 백틱 둘 사이를 코드로 보지 않도록).
@@ -75,15 +73,50 @@ def _code_spans(body: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _sub_links(replace: Callable[[re.Match[str]], str], body: str) -> str:
-    """코드 블록과 인라인 코드를 뺀 부분에서만 위키링크를 `replace`로 바꾼다."""
+def _links_outside_code(body: str) -> Iterable[tuple[re.Match[str], bool]]:
+    """코드 블록과 인라인 코드 밖의 `[[...]]`를 (일치 결과, 끼워 넣기 여부)로 차례로 돌려준다.
+
+    줄 맨 앞이나 공백 뒤의 `!`가 붙은 `![[그림.png]]`가 끼워 넣기(이미지 등)다. 글자나 코드 바로 뒤의
+    느낌표("중요하다![[문서]]")는 끼워 넣기가 아니다.
+    """
+    spans = _code_spans(body)
+    index = 0
+    for match in _LINK_PATTERN.finditer(body):
+        start = match.start()
+        while index < len(spans) and spans[index][1] <= start:
+            index += 1
+        if index < len(spans) and spans[index][0] <= start:
+            continue
+        embed = start >= 1 and body[start - 1] == "!" and (start == 1 or body[start - 2].isspace())
+        yield match, embed
+
+
+def embed_targets(body: str) -> set[str]:
+    """본문에 있는 끼워 넣기(`![[...]]`)의 안쪽 글자를 모은다.
+
+    Args:
+        body: 마크다운 본문.
+
+    Returns:
+        코드 밖에 있는 끼워 넣기의 `[[`와 `]]` 사이 글자 집합.
+    """
+    return {match.group(1) for match, embed in _links_outside_code(body) if embed}
+
+
+def _sub_links(
+    replace: Callable[[re.Match[str]], str], body: str, embeds: Iterable[str] | None = None
+) -> str:
+    """코드 밖의 위키링크를 `replace`로 바꾼다. 끼워 넣기는 `embeds`에 있는 것만(None이면 모두) 그대로 둔다."""
+    known = set(embeds) if embeds is not None else None
     parts: list[str] = []
     pos = 0
-    for begin, end in _code_spans(body):
-        parts.append(_LINK_PATTERN.sub(replace, body[pos:begin]))
-        parts.append(body[begin:end])
-        pos = end
-    parts.append(_LINK_PATTERN.sub(replace, body[pos:]))
+    for match, embed in _links_outside_code(body):
+        if embed and (known is None or match.group(1) in known):
+            continue
+        parts.append(body[pos:match.start()])
+        parts.append(replace(match))
+        pos = match.end()
+    parts.append(body[pos:])
     return "".join(parts)
 _RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
@@ -234,32 +267,36 @@ def _name_key(text: str) -> str:
     return re.sub(r"[\s_]+", "", unicodedata.normalize("NFC", text)).lower()
 
 
-# 표시 글자의 낱말 끝에 붙어도 같은 낱말로 보는 말(조사와 흔한 어미, 영어 복수형).
-_LABEL_ENDINGS = frozenset({
+# 표시 글자의 낱말 끝에 붙어도 같은 낱말로 보는 말: 조사와 흔한 어미(둘까지 겹칠 수 있다), 영어 복수형.
+_KOREAN_ENDINGS = frozenset({
     "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과", "만", "란", "들", "인",
     "으로", "에서", "에는", "에도", "에서는", "으로는", "이란", "처럼", "와의", "과의", "이다", "이며", "입니다",
-    "s", "es",
 })
+_LABEL_ENDINGS = frozenset(
+    _KOREAN_ENDINGS | {a + b for a in _KOREAN_ENDINGS for b in _KOREAN_ENDINGS} | {"s", "es"}
+)
+_HANGUL = re.compile(r"[가-힣]")
 
 
 def _name_words(text: str) -> list[str]:
-    """이름 비교용으로 공백·밑줄·괄호·쉼표에서 나누고 앞뒤 문장 부호를 뗀 소문자 낱말 목록을 만든다."""
-    words = re.split(r"[\s_()（）\[\],，]+", unicodedata.normalize("NFC", text).lower())
-    return [w for w in (word.strip(".:;!?\"'“”‘’") for word in words) if w]
+    """이름 비교용 소문자 낱말 목록을 만든다.
+
+    공백·밑줄·괄호·쉼표·붙임표·빗금·가운뎃점에서 나누고, 낱말 앞뒤의 문장 부호와 강조 표시를 뗀다.
+    """
+    words = re.split(r"[\s_()（）\[\],，\-/·]+", unicodedata.normalize("NFC", text).lower())
+    return [w for w in (word.strip(".:;!?\"'“”‘’*`<>「」『』《》〈〉…~") for word in words) if w]
 
 
 def _same_word(title_word: str, label_word: str) -> bool:
-    """표시 글자의 낱말이 제목의 낱말과 같거나, 거기에 조사·어미 하나가 붙은 것인지 확인한다.
+    """표시 글자의 낱말이 제목의 낱말과 같거나, 거기에 조사·어미가 붙은 것인지 확인한다.
 
-    한 글자 낱말은 같을 때만 인정한다('사'와 '사과'를 같은 낱말로 보지 않도록).
+    한글 한 글자 낱말은 같을 때만 인정한다('사'와 '사과'를 같은 낱말로 보지 않도록).
     """
     if label_word == title_word:
         return True
-    return (
-        len(title_word) >= 2
-        and label_word.startswith(title_word)
-        and label_word[len(title_word):] in _LABEL_ENDINGS
-    )
+    if len(title_word) < 2 and _HANGUL.fullmatch(title_word):
+        return False
+    return label_word.startswith(title_word) and label_word[len(title_word):] in _LABEL_ENDINGS
 
 
 def _words_within(inner: list[str], outer: list[str], label_is_inner: bool) -> bool:
@@ -287,8 +324,9 @@ def label_names_title(title: str, label: str, target_body: str) -> bool:
     """링크의 표시 글자가 대상 문서를 이름으로 가리키는지 판단한다.
 
     다음 가운데 하나면 참이다: 표시 글자와 제목이 같다(공백·밑줄·대소문자 무시). 표시 글자가 두 글자
-    이상이고, 공백·밑줄로 나눈 낱말 단위로 한쪽이 다른 쪽에 이어서 들어 있다(표시 글자의 낱말에 조사가
-    붙은 것은 같은 낱말로 본다. 낱말의 일부일 뿐인 'AI'와 'RAID_구성'은 해당하지 않는다). 또는 대상 문서 본문에서 제목 바로 뒤
+    이상이고, 낱말 단위(`_name_words`)로 한쪽이 다른 쪽에 이어서 들어 있다(표시 글자의 낱말에 조사나
+    흔한 어미가 붙은 것은 같은 낱말로 본다. 낱말의 일부일 뿐인 'AI'와 'RAID_구성'은 해당하지 않는다).
+    또는 대상 문서 본문에서 제목 바로 뒤
     괄호 안에 쉼표로 나열된 별칭 가운데 하나다(예: '검색 증강 생성(RAG, …)'의 'RAG'. 제목이
     `**굵게**` 표시된 경우도 인정한다).
 
@@ -303,12 +341,14 @@ def label_names_title(title: str, label: str, target_body: str) -> bool:
     name, shown = _name_key(title), _name_key(label)
     if name and shown == name:
         return True
-    if len(shown) < 2 or len(name) < 2:
+    if len(shown) < 2 or not name:
         return False
     title_words, label_words = _name_words(title), _name_words(label)
-    if _words_within(label_words, title_words, label_is_inner=True) or _words_within(
+    # 한글 한 글자 제목은 낱말로 들어 있다는 것만으로는 인정하지 않는다('이' 문서와 '이 문서').
+    one_hangul = len(name) < 2 and _HANGUL.fullmatch(name) is not None
+    if not one_hangul and (_words_within(label_words, title_words, label_is_inner=True) or _words_within(
         title_words, label_words, label_is_inner=False
-    ):
+    )):
         return True
     pattern = re.compile(
         r"[\s_]*".join(re.escape(ch) for ch in name) + r"[\s*_`]*[(（]([^)）]*)[)）]", re.IGNORECASE
@@ -350,6 +390,7 @@ def rewrite_links(
     existing_titles: Iterable[str],
     allowed: Iterable[str] | None = None,
     keep: Callable[[str, str], bool] | None = None,
+    embeds: Iterable[str] | None = None,
 ) -> tuple[str, list[str]]:
     """본문의 위키링크 대상을 정식 제목으로 맞추고 대상 목록을 수집한다.
 
@@ -362,6 +403,8 @@ def rewrite_links(
             표시 글자(없으면 대상 글자)만 남기고 목록에도 넣지 않는다. None이면 모두 허용한다.
         keep: (정식 제목, 표시 글자)를 받아 링크를 남길지 답하는 함수. 거짓이면 그 링크도
             같은 방식으로 푼다. None이면 모두 남긴다.
+        embeds: 그대로 둘 끼워 넣기(`![[...]]`)의 안쪽 글자들. 여기에 없는 끼워 넣기는 보통 링크처럼
+            검사한다(모델이 새로 넣은 것). None이면 끼워 넣기를 모두 그대로 두고 목록에도 넣지 않는다.
 
     Returns:
         (고친 본문, 정식 제목 목록 - 등장 순서, 중복 제거). 정규화에 실패한
@@ -389,4 +432,4 @@ def rewrite_links(
             return match.group(0)
         return f"[[{canonical}|{label if sep else target}]]"
 
-    return _sub_links(_replace, body), targets
+    return _sub_links(_replace, body, embeds), targets
