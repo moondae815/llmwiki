@@ -734,7 +734,7 @@ PARTICLE_CONTRIB = "\n\n".join([
     "두 버전 사이에 차이 없음이 확인되었다.", "직원들의 피로 문제가 계속 제기되었다.",
     "버전 1과 2를 모두 지원한다고 한다.", "값은 조항 (가) 항목을 따른다고 한다.",
     "서버는 장애가 나면 자동으로 재시작한다.", "자세한 내용은 [[인도]] 문서를 참고한다.",
-    "하나 둘 셋 넷은 숫자다.",
+    "하나 둘 셋 넷은 숫자다.", "서버는 좋다.", "먼저 서버를, 다음에 저장소를 점검한다.",
 ])
 
 
@@ -749,7 +749,8 @@ PARTICLE_CONTRIB = "\n\n".join([
     "자세한 내용은 [[인]] 문서를 참고한다.",
     "서버가 장애가 나면 자동으로 재시작한다.",      # 조사를 바꿈
     "서버 장애가 나면 자동 재시작한다.",            # 조사 둘을 뺌
-    "하나 둘 셋 넷 숫자다.",                        # 8자보다 짧은 문장
+    "하나 둘 셋 넷 숫자다.",                        # 넷은 → 넷 (한 글자 낱말)
+    "서버 좋다.",                                   # 8자보다 짧은 문장
 ])
 def test_near_mode_rejects_edits_that_only_look_like_a_particle(line):
     from src.compiler.core import KnowledgeCompiler
@@ -760,7 +761,8 @@ def test_near_mode_rejects_edits_that_only_look_like_a_particle(line):
 @pytest.mark.parametrize("line", [
     "서버는 장애가 나면 자동 재시작한다.",           # 두 글자 조사(으로)
     "서버는 장애 나면 자동으로 재시작한다.",
-    "**서버**는 장애가 나면 자동으로 재시작한다.",
+    "**서버** 장애가 나면 자동으로 재시작한다.",     # 강조한 낱말에서 조사가 빠짐
+    "먼저 서버, 다음에 저장소를 점검한다.",          # 조사 뒤에 쉼표
     "두 버전 사이에 차이 없음 확인되었다.",
 ])
 def test_near_mode_accepts_a_real_particle_difference(line):
@@ -774,8 +776,21 @@ def test_near_mode_stays_fast_on_one_very_long_unpunctuated_line():
 
     from src.compiler.core import KnowledgeCompiler
 
-    source = " ".join(f"항목{i}은" for i in range(20000))
+    source = " ".join(f"항목{i}값은" for i in range(20000))
     started = time.perf_counter()
     assert not KnowledgeCompiler._only_source_text(f"# X\n\n{source} 틀림", source, near=True)
     assert KnowledgeCompiler._only_source_text(f"# X\n\n{source}", source, near=True)
     assert time.perf_counter() - started < 5
+
+
+def test_near_mode_applies_only_up_to_the_word_limit():
+    from src.compiler.core import NEAR_COPY_MAX_WORDS, KnowledgeCompiler
+
+    def pair(count: int) -> tuple[str, str]:
+        words = [f"낱말{i}값" for i in range(count - 1)]
+        return " ".join(["서버", *words]) + ".", " ".join(["서버는", *words]) + "."
+
+    body, source = pair(NEAR_COPY_MAX_WORDS)
+    assert KnowledgeCompiler._only_source_text(f"# X\n\n{body}", source, near=True)
+    body, source = pair(NEAR_COPY_MAX_WORDS + 1)
+    assert not KnowledgeCompiler._only_source_text(f"# X\n\n{body}", source, near=True)
