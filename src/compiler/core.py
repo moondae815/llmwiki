@@ -397,6 +397,8 @@ class KnowledgeCompiler:
         self.aborted: str | None = None
         # 이번 실행에서 아주 사라진 문서 제목들. 실행 끝에 `unlink_removed_pages`가 처리한다.
         self._removed_titles: set[str] = set()
+        # 이번 실행에서 다음 실행으로 넘긴(해시를 비운) 원본이 있는지. 있으면 링크를 정리하지 않는다.
+        self._requeued = False
 
     # ---- 공개 API ----
 
@@ -542,6 +544,7 @@ class KnowledgeCompiler:
         self._apply(source_key, source_hash, merged, deletions, requeue)
         # 아주 사라진 문서(다시 만들려고 지운 공유 문서는 제외)는 실행 끝에 링크를 정리할 후보로 적어 둔다.
         self._removed_titles |= {task.title for task in deletions if not task.others}
+        self._requeued = self._requeued or bool(requeue) or source_hash == ""
         for task in deletions:
             if task.keep_file:
                 print(
@@ -1295,13 +1298,17 @@ class KnowledgeCompiler:
         다시 생겼거나(자리표시가 아님) 아무도 링크하지 않으면 할 일이 없다. 손댄 문서의 링크는 그대로 두며,
         그 대상은 자리표시("미작성")로 남는다. 모델 호출은 없다.
 
-        고쳐 쓸 파일이 읽은 뒤에 바뀌었으면 아무것도 쓰지 않는다. 실패하면 사유를 stderr에 출력하고
-        DB를 되돌린다(링크는 미작성으로 남는다).
+        문서마다 따로 반영한다. 고쳐 쓸 파일이 읽은 뒤에 바뀌었거나 쓰기가 실패한 문서는 사유를 stderr에
+        출력하고 그 문서의 DB 기록만 되돌린다(그 문서의 링크는 미작성으로 남고, 나머지 문서는 계속 처리한다).
+        이번 실행에서 다음 실행으로 넘긴 원본이 있으면(공유 문서를 다시 만드는 경우) 아무것도 풀지 않는다.
+        그 원본이 사라진 문서를 다시 만들 수 있기 때문이다.
 
         Returns:
             링크를 풀어 다시 쓴 문서의 제목들(제목순).
         """
         removed, self._removed_titles = self._removed_titles, set()
+        if self._requeued:
+            return []
         gone = set()
         for title in removed:
             row = self.db.get_document(title)
@@ -1309,26 +1316,37 @@ class KnowledgeCompiler:
                 gone.add(title)
         if not gone:
             return []
+        done: list[str] = []
         try:
             all_titles = [item["title"] for item in self.db.list_catalog()]
             unlinked = self._unlink_gone(gone, all_titles, set())
-            now = int(time.time())
-            with self.db.transaction():
-                for u in unlinked:
-                    self.db.update_document_content(u.doc_id, u.body, now)
-                    self._replace_links(u.doc_id, u.title, u.targets, now)
-                self.db.delete_orphan_placeholders()
-                for u in unlinked:   # 쓰기 전에 모두 확인한다: 하나라도 바뀌었으면 아무 파일도 쓰지 않는다.
-                    if file_fingerprint(u.path) != u.fingerprint:
-                        raise SourceCompileError(
-                            f"링크를 정리하는 중에 파일이 수정되었습니다: 문서 '{u.title}' ({u.path})."
-                        )
-                for u in unlinked:
-                    write_wiki_file(u.path, u.frontmatter, u.body)
-        except (SourceCompileError, WikiFileError, OSError, sqlite3.Error) as e:
+        except (WikiFileError, OSError, sqlite3.Error) as e:
             print(f"경고: 지워진 문서로 가는 링크를 정리하지 못했습니다(미작성으로 남습니다): {e}", file=sys.stderr)
             return []
-        return sorted(u.title for u in unlinked)
+        now = int(time.time())
+        for u in unlinked:
+            # 문서마다 따로 반영한다: 한 문서의 쓰기가 실패해도 그 문서의 DB 기록만 되돌아가므로
+            # 파일과 DB가 어긋나지 않는다.
+            try:
+                with self.db.transaction():
+                    self.db.update_document_content(u.doc_id, u.body, now)
+                    self._replace_links(u.doc_id, u.title, u.targets, now)
+                    if file_fingerprint(u.path) != u.fingerprint:
+                        raise SourceCompileError("링크를 정리하는 중에 파일이 수정되었습니다.")
+                    write_wiki_file(u.path, u.frontmatter, u.body)
+                done.append(u.title)
+            except (SourceCompileError, WikiFileError, OSError, sqlite3.Error) as e:
+                print(
+                    f"경고: 문서 '{u.title}'에서 지워진 문서로 가는 링크를 정리하지 못했습니다"
+                    f"(그 링크는 미작성으로 남습니다): {e} ({u.path})",
+                    file=sys.stderr,
+                )
+        try:
+            with self.db.transaction():
+                self.db.delete_orphan_placeholders()
+        except sqlite3.Error as e:
+            print(f"경고: 쓰이지 않는 미작성 문서를 정리하지 못했습니다: {e}", file=sys.stderr)
+        return sorted(done)
 
     def _unlink_gone(self, gone: set[str], all_titles: list[str], skip: set[str]) -> list[_Unlinked]:
         """사라진 문서를 링크하는, 손댄 적 없는 다른 문서들에서 그 링크를 푼 결과를 만든다(쓰지는 않는다).

@@ -1197,3 +1197,73 @@ def test_kept_file_is_cleaned_before_any_other_file_is_removed(ws, monkeypatch):
     monkeypatch.setattr(core, "strip_compiler_keys", fail)
     assert ws.compiler(FakeLLM([merged("# K")])).remove_source("a.txt") is False
     assert os.path.exists(_path(ws, "Z")) and ws.db.get_document("Z") is not None   # 아무것도 지워지지 않았다
+
+
+# ---- 21. 링크 정리의 부분 실패, 다음 실행으로 넘긴 원본 ----
+
+def test_failed_write_while_unwrapping_leaves_that_page_consistent_and_does_the_others(ws, monkeypatch, capsys):
+    from src.compiler import core
+
+    ws.write("c.txt", "c")
+    _a_and_a_page_linking_to_it(ws)
+    assert ws.compiler(FakeLLM([plan(("C", SC)), merged(f"# C\n\n{SC}\n\n[[A]] 도 본다.")])).compile_source("c.txt")
+    compiler = ws.compiler(FakeLLM([]))
+    assert compiler.remove_source("a.txt") is True
+    before_c = _bytes(_path(ws, "C"))
+    original = core.write_wiki_file
+
+    def fail_for_c(path, frontmatter, body):
+        if os.path.basename(path) == "C.md":
+            raise PermissionError("파일이 열려 있음")
+        original(path, frontmatter, body)
+
+    monkeypatch.setattr(core, "write_wiki_file", fail_for_c)
+    capsys.readouterr()
+    assert compiler.unlink_removed_pages() == ["B"]
+    assert "[[A]]" not in read_wiki_file(_path(ws, "B")).body
+    assert ws.db.get_document("B")["content"] == read_wiki_file(_path(ws, "B")).body
+    assert _bytes(_path(ws, "C")) == before_c and "[[A]]" in ws.db.get_document("C")["content"]
+    placeholder = ws.db.get_document("A")
+    assert placeholder["is_placeholder"] == 1
+    assert [b["title"] for b in ws.db.get_backlinks(placeholder["id"])] == ["C"]
+    err = capsys.readouterr().err
+    assert "C" in err and "미작성" in err
+
+
+def test_links_are_not_unwrapped_in_a_run_that_requeued_a_source(ws, capsys):
+    from compile import run
+    from src.compiler.core import CompilerSettings
+
+    for name in ("a.txt", "b.txt", "d.txt"):
+        ws.write(name, name)
+    assert ws.compiler(FakeLLM([plan(("X", SA), ("Y", SC)), merged(f"# X\n\n{SA}"), merged(f"# Y\n\n{SC}")])).compile_source("a.txt")
+    assert ws.compiler(FakeLLM([plan(("X", SB)), merged(f"# X\n\n{SA}\n\n{SB}")])).compile_source("b.txt")
+    assert ws.compiler(FakeLLM([plan(("D", LONG)), merged(f"# D\n\n{LONG}\n\n[[Y]] 참고.")])).compile_source("d.txt")
+    before = _bytes(_path(ws, "D"))
+    ws.write("a.txt", "a2")                 # 이번에는 Y를 계획하지 않고, X 병합은 B의 문장을 계속 잃는다
+    llm = FakeLLM([plan(("X", SA2))] + [merged(f"# X\n\n{SA2}")] * 3)
+    assert run(ws.raw_dir, ws.wiki_dir, ws.db, llm, CompilerSettings()) == 0
+    assert ws.db.get_source_hash("a.txt") == ""                  # 다음 실행에서 다시 컴파일된다(Y를 다시 계획할 수 있다)
+    assert _bytes(_path(ws, "D")) == before and ws.db.get_document("Y")["is_placeholder"] == 1
+
+
+def test_kept_file_is_cleaned_before_merged_files_are_written(ws, monkeypatch):
+    from src.compiler import core
+
+    ws.write("a.txt", "a")
+    ws.write("b.txt", "b")
+    llm = FakeLLM([plan(("K", SA), ("X", SC)), merged(f"# K\n\n{SA}"), merged(f"# X\n\n{SC}")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert ws.compiler(FakeLLM([plan(("X", SB)), merged(f"# X\n\n{SC}\n\n{SB}")])).compile_source("b.txt")
+    wiki_file = read_wiki_file(_path(ws, "K"))
+    write_wiki_file(_path(ws, "K"), wiki_file.frontmatter, wiki_file.body + "\n\n내 메모")
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    before_x = _bytes(_path(ws, "X"))
+
+    def fail(path):
+        raise PermissionError("파일이 열려 있음")
+
+    monkeypatch.setattr(core, "strip_compiler_keys", fail)
+    llm = FakeLLM([merged("# K"), merged(f"# X\n\n{SB}")])
+    assert ws.compiler(llm).remove_source("a.txt") is False
+    assert llm.count("wiki_merge") == 2 and _bytes(_path(ws, "X")) == before_x
