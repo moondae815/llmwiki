@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from enum import Enum
 from typing import Any, Callable, Protocol, TypeVar
 
@@ -42,6 +43,8 @@ APPEND_MIN_LENGTH_RATIO = 0.5
 SHARED_MIN_LENGTH_RATIO = 0.3
 MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
+NEAR_COPY_RATIO = 0.85  # 본문의 줄이 기여분의 줄을 '조금 고쳐 쓴 것'이라고 볼 글자 일치 비율(모델이 빈 철회를 답했을 때만 쓴다).
+NEAR_COPY_MIN_CHARS = 8  # 이보다 짧은 줄은 비율이 우연히 높게 나오므로 완전히 같아야 한다.
 MIN_KEY_CHARS = 5  # 공백과 표·강조 기호를 뗀 뒤 이보다 짧은 문장도 비교하지 않는다.
 ADD_MAX_MISSING_RATIO = 0.2  # 새로 반영할 내용의 문장 가운데 병합 결과에서 빠져도 되는 최대 비율.
 ADD_MIN_SENTENCES_FOR_SLACK = 3  # 문장이 이 수 이상이면 비율과 상관없이 한 문장까지는 빠져도 된다.
@@ -407,7 +410,10 @@ class KnowledgeCompiler:
             elif task.op is DocOp.RETRACT and self._is_empty_body(m.result.body):
                 # 다른 기여 원본이 없는 철회는 사용자가 손댄 적 있는 문서뿐이다(명세 5.4절 개정):
                 # 모델의 판단으로 사용자 글을 지우지 않도록 파일은 남기고 DB 기록만 지운다.
-                task.keep_file = not task.others
+                # 단, 본문의 모든 줄이 이 원본의 기여분을 조금 고쳐 쓴 것뿐이면(코드도 남길 것이 없다고 보면) 지운다.
+                task.keep_file = not task.others and not self._only_source_text(
+                    task.current_body or "", task.retract or "", NEAR_COPY_RATIO
+                )
                 deletions.append(task)
             else:
                 merged.append(m)
@@ -571,7 +577,7 @@ class KnowledgeCompiler:
                         user_edited=edited or bool(row["user_edited"]))
 
     @staticmethod
-    def _only_source_text(body: str, retract: str) -> bool:
+    def _only_source_text(body: str, retract: str, min_ratio: float = 1.0) -> bool:
         """문서 본문이 한 원본의 기여분만으로 이루어져 있는지 코드로 확인한다.
 
         첫 줄의 문서 제목을 뺀 본문의 모든 줄이 기여분의 줄 또는 문장과 **같아야** 참이다(링크 문법,
@@ -579,9 +585,14 @@ class KnowledgeCompiler:
         같다고 보지 않으므로, 사용자가 쓴 짧은 메모·소제목·태그·코드도 남는 글로 센다. 모델이 문장을
         조금이라도 고쳐 쓴 문서는 거짓이 되어 철회 병합으로 넘어간다(안전한 쪽).
 
+        `min_ratio`를 1보다 작게 주면 '같다' 대신 '거의 같다'로 본다: `NEAR_COPY_MIN_CHARS`자 이상인 줄·문장은
+        기여분의 어떤 줄·문장과 글자 일치 비율이 `min_ratio` 이상이면 통과한다. 모델이 조사 하나를 빼는 식으로
+        고쳐 쓴 문장을 받아들이기 위한 것으로, 모델이 '남는 내용이 없다'고 답한 뒤에만 쓴다(명세 5.4절).
+
         Args:
             body: 문서 본문.
             retract: 그 원본의 기여분.
+            min_ratio: 같다고 볼 최소 글자 일치 비율(1.0이면 완전히 같아야 함).
 
         Returns:
             기여분을 걷어내면 제목 외에 남는 글이 없으면 True.
@@ -592,6 +603,17 @@ class KnowledgeCompiler:
             symbols, whole, sentences = KnowledgeCompiler._line_keys(line)
             known_symbols.add(symbols)
             known_text.update([whole, *sentences])
+
+        def known(key: str) -> bool:
+            if key in known_text:
+                return True
+            if min_ratio >= 1.0 or len(key) < NEAR_COPY_MIN_CHARS:
+                return False
+            return any(
+                SequenceMatcher(None, key, other, autojunk=False).ratio() >= min_ratio
+                for other in known_text if other
+            )
+
         title_seen = False
         for line in body.split("\n"):
             if not line.strip():
@@ -604,7 +626,7 @@ class KnowledgeCompiler:
             if symbols:
                 if symbols not in known_symbols:
                     return False
-            elif whole not in known_text and not all(s in known_text for s in sentences):
+            elif not known(whole) and not all(known(s) for s in sentences):
                 return False
         return True
 

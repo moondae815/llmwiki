@@ -594,3 +594,49 @@ def test_flagged_page_with_a_note_that_occurs_in_the_source_is_not_deleted_outri
     llm = FakeLLM([merged("# X\n\n기여한")])
     assert ws.compiler(llm).remove_source("a.txt") is True
     assert llm.count("wiki_merge") == 1 and "기여한" in read_wiki_file(_path(ws, "X")).body
+
+
+# ---- 12. 모델도 코드도 '남길 것이 없다'고 할 때만 손댄 문서의 파일을 지운다 ----
+
+P4_REWORDED = "목차 문서는 모든 문서 제목과 요약을 담는다."      # P4에서 조사 하나가 빠진 문장
+
+
+def _flagged_page_with_a_reworded_sentence(ws: Any, extra: str = "") -> None:
+    ws.write("a.txt", "a")
+    body = f"# X\n\n{P2}\n\n{P3}\n\n{P4_REWORDED}{extra}"
+    assert ws.compiler(FakeLLM([plan(("X", f"{P2}\n\n{P3}\n\n{P4}")), merged(body)])).compile_source("a.txt")
+    with ws.db.transaction():
+        ws.db.conn.execute("UPDATE documents SET user_edited = 1")
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+
+
+def test_empty_retract_deletes_the_file_when_the_page_is_a_near_copy_of_the_source(ws):
+    _flagged_page_with_a_reworded_sentence(ws)
+    llm = FakeLLM([merged("# X")])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 1                      # 글자가 달라 모델에게 먼저 묻는다
+    assert not os.path.exists(_path(ws, "X")) and ws.db.get_document("X") is None
+
+
+def test_empty_retract_keeps_the_file_when_the_page_has_other_text(ws, capsys):
+    _flagged_page_with_a_reworded_sentence(ws, extra="\n\n중요")
+    before = _bytes(_path(ws, "X"))
+    capsys.readouterr()
+    assert ws.compiler(FakeLLM([merged("# X")])).remove_source("a.txt") is True
+    assert _bytes(_path(ws, "X")) == before and ws.db.get_document("X") is None
+    assert "그대로 두었습니다" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ("", True),
+    ("\n\n중요", False),
+    ("\n\n## 내 생각", False),
+    ("\n\n위키 폴더는 사람이 쓰고 고치는 메모를 담는다.", False),   # 닮았지만 뜻이 다른 사용자 문장
+])
+def test_only_source_text_with_a_ratio_accepts_near_copies_only(extra, expected):
+    from src.compiler.core import NEAR_COPY_RATIO, KnowledgeCompiler
+
+    body = f"# X\n\n{P2}\n\n{P3}\n\n{P4_REWORDED}{extra}"
+    contrib = f"{P2}\n\n{P3}\n\n{P4}"
+    assert KnowledgeCompiler._only_source_text(body, contrib) is False
+    assert KnowledgeCompiler._only_source_text(body, contrib, NEAR_COPY_RATIO) is expected
