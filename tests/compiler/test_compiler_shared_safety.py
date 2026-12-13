@@ -4,6 +4,8 @@
 import os
 from typing import Any
 
+import pytest
+
 from conftest import FakeLLM, merged, plan
 from src.compiler.prompts import build_merge_prompt
 from src.compiler.titles import rewrite_links
@@ -540,3 +542,55 @@ def test_table_separator_rows_are_not_compared_as_sentences(ws):
     llm = FakeLLM([plan(("X", SA2)), merged(f"# X\n\n{SA2}\n\n{mine}")])
     assert ws.compiler(llm).compile_source("a.txt")
     assert llm.count("wiki_merge") == 1
+
+
+# ---- 11. 본문이 원본의 내용뿐인지 판단 (세 번째 검토) ----
+
+CONTRIB = (
+    "RAG는 검색 증강 생성(Retrieval-Augmented Generation)이다. 청크 크기는 512 토큰이 중요하다. TODO 목록은 없다.\n\n"
+    "## 구성\n\n- 원본 폴더는 사람이 넣는 자료를 담는다.\n- 위키 폴더는 모델이 쓰는 문서를 담는다.\n\n"
+    "| 항목 | 값 |\n| --- | --- |\n| 청크 크기 | 512 토큰 |\n\n```bash\n# 주석 줄\nls -la\n```"
+)
+PAGE = (
+    "# 제목\n\n[[검색_증강_생성|RAG]]는 검색 증강 생성(Retrieval-Augmented Generation)이다. "
+    "청크 크기는 512 토큰이 **중요**하다. TODO 목록은 없다.\n\n"
+    "## 구성\n\n* 원본 폴더는 사람이 넣는 자료를 담는다.\n* 위키 폴더는 모델이 쓰는 문서를 담는다.\n\n"
+    "|항목|값|\n| --- | --- |\n|청크 크기|512 토큰|\n\n```bash\n# 주석 줄\nls -la\n```"
+)
+
+
+def test_only_source_text_accepts_a_reformatted_copy_of_the_contribution():
+    from src.compiler.core import KnowledgeCompiler
+
+    assert KnowledgeCompiler._only_source_text(PAGE, CONTRIB)
+    assert KnowledgeCompiler._only_source_text("# 제목", CONTRIB)
+    assert KnowledgeCompiler._only_source_text("", CONTRIB)
+
+
+@pytest.mark.parametrize("extra", [
+    "중요",                               # 기여분 안에 들어 있는 낱말뿐인 메모
+    "TODO",
+    "512",
+    "## 내 생각: 이 문서는 틀렸다",        # 사용자가 넣은 소제목
+    "#검토필요 #내메모",                   # 태그 줄
+    "```\n# 내가 적은 주석\n```",        # 사용자가 넣은 코드
+    "[[내_개인_노트|RAG]]",                # 사용자가 넣은 링크
+    "-_- ::",
+    "> 청크 크기는 512 토큰이 중요하다.",   # 인용으로 옮겨 적은 줄
+    "확인함",
+])
+def test_only_source_text_rejects_pages_with_anything_else(extra):
+    from src.compiler.core import KnowledgeCompiler
+
+    assert not KnowledgeCompiler._only_source_text(f"{PAGE}\n\n{extra}", CONTRIB)
+
+
+def test_flagged_page_with_a_note_that_occurs_in_the_source_is_not_deleted_outright(ws):
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}\n\n기여한")])).compile_source("a.txt")
+    with ws.db.transaction():
+        ws.db.conn.execute("UPDATE documents SET user_edited = 1")
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    llm = FakeLLM([merged("# X\n\n기여한")])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 1 and "기여한" in read_wiki_file(_path(ws, "X")).body

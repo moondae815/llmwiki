@@ -92,7 +92,7 @@ def _sentences(text: str) -> list[str]:
             key = _key(sentence)
             # 표 구분선(|---|---|)이나 가로줄처럼 글자가 없는 줄, 기호를 떼면 너무 짧은 줄은 우연히 겹친다.
             if (len(sentence) >= MIN_LEFTOVER_CHARS and len(key) >= MIN_KEY_CHARS
-                    and re.sub(r"[-:=_]", "", key)):
+                    and re.sub(r"[-:=]", "", key)):
                 found.append(sentence)
     return found
 # 파일이 없을 때의 지문 값(SHA-256 16진수와 겹치지 않는다).
@@ -574,8 +574,10 @@ class KnowledgeCompiler:
     def _only_source_text(body: str, retract: str) -> bool:
         """문서 본문이 한 원본의 기여분만으로 이루어져 있는지 코드로 확인한다.
 
-        제목 줄을 뺀 본문의 모든 문장이 기여분에 있으면(링크 문법, 띄어쓰기, 목록·표·강조 기호의
-        차이는 무시) 참이다. 길이와 상관없이 모든 문장을 보므로 사용자가 쓴 짧은 메모도 남는 글로 센다.
+        첫 줄의 문서 제목을 뺀 본문의 모든 줄이 기여분의 줄 또는 문장과 **같아야** 참이다(링크 문법,
+        띄어쓰기, 목록·표·강조 기호의 차이는 무시). 기여분 어딘가에 들어 있는 낱말이라는 것만으로는
+        같다고 보지 않으므로, 사용자가 쓴 짧은 메모·소제목·태그·코드도 남는 글로 센다. 모델이 문장을
+        조금이라도 고쳐 쓴 문서는 거짓이 되어 철회 병합으로 넘어간다(안전한 쪽).
 
         Args:
             body: 문서 본문.
@@ -584,15 +586,44 @@ class KnowledgeCompiler:
         Returns:
             기여분을 걷어내면 제목 외에 남는 글이 없으면 True.
         """
-        source = _key(retract)
+        known_text: set[str] = set()
+        known_symbols: set[str] = set()
+        for line in retract.split("\n"):
+            symbols, whole, sentences = KnowledgeCompiler._line_keys(line)
+            known_symbols.add(symbols)
+            known_text.update([whole, *sentences])
+        title_seen = False
         for line in body.split("\n"):
-            if line.lstrip().startswith("#"):
+            if not line.strip():
                 continue
-            for sentence in _SENTENCE_END.split(_LIST_MARKER.sub("", line)):
-                key = _key(sentence)
-                if re.sub(r"[-:=_]", "", key) and key not in source:
+            if not title_seen:
+                title_seen = True
+                if line.startswith("# "):
+                    continue
+            symbols, whole, sentences = KnowledgeCompiler._line_keys(line)
+            if symbols:
+                if symbols not in known_symbols:
                     return False
+            elif whole not in known_text and not all(s in known_text for s in sentences):
+                return False
         return True
+
+    @staticmethod
+    def _line_keys(line: str) -> tuple[str, str, list[str]]:
+        """한 줄을 `_only_source_text`가 비교할 열쇠로 바꾼다.
+
+        Args:
+            line: 본문 또는 기여분의 한 줄.
+
+        Returns:
+            (기호만 있는 줄이면 공백을 뺀 줄 그대로이고 아니면 빈 문자열, 줄 전체의 열쇠, 문장별 열쇠 목록).
+            소제목 표시(`#`)와 목록 기호는 떼고 비교한다.
+        """
+        core = re.sub(r"^\s*#{1,6}\s+", "", _LIST_MARKER.sub("", line))
+        whole = _key(core)
+        if not re.sub(r"[-:=]", "", whole):
+            return re.sub(r"\s+", "", line), "", []
+        return "", whole, [k for k in (_key(s) for s in _SENTENCE_END.split(core)) if k]
 
     def _is_unchanged(self, title: str, content: str, previous: str | None) -> bool:
         """이 원본이 문서에 반영할 내용이 이전 기여분과 같아 병합할 필요가 없는지 확인한다.

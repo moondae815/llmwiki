@@ -270,3 +270,13 @@ def test_migration_does_not_flag_again_when_another_opener_already_migrated(tmp_
     db._migrate_v2_to_v3()                                # 버전을 2로 읽은 뒤 늦게 도착한 두 번째 연결
     assert db.get_document("New")["user_edited"] == 0
     db.close()
+
+
+def test_late_migration_refuses_a_database_that_is_already_newer(tmp_path):
+    db = WikiDatabase(str(tmp_path / "newer.db"))
+    db.conn.execute("PRAGMA user_version = 4")
+    db.conn.commit()
+    with pytest.raises(SchemaVersionError):
+        db._migrate_v2_to_v3()
+    assert not db.conn.in_transaction
+    db.close()
