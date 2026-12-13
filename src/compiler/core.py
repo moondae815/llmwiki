@@ -42,6 +42,7 @@ APPEND_MIN_LENGTH_RATIO = 0.5
 SHARED_MIN_LENGTH_RATIO = 0.3
 MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
+MIN_KEY_CHARS = 5  # 공백과 표·강조 기호를 뗀 뒤 이보다 짧은 문장도 비교하지 않는다.
 ADD_MAX_MISSING_RATIO = 0.2  # 새로 반영할 내용의 문장 가운데 병합 결과에서 빠져도 되는 최대 비율.
 ADD_MIN_SENTENCES_FOR_SLACK = 3  # 문장이 이 수 이상이면 비율과 상관없이 한 문장까지는 빠져도 된다.
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
@@ -88,7 +89,10 @@ def _sentences(text: str) -> list[str]:
             continue
         for sentence in _SENTENCE_END.split(_LIST_MARKER.sub("", line)):
             sentence = _plain(sentence)
-            if len(sentence) >= MIN_LEFTOVER_CHARS:
+            key = _key(sentence)
+            # 표 구분선(|---|---|)이나 가로줄처럼 글자가 없는 줄, 기호를 떼면 너무 짧은 줄은 우연히 겹친다.
+            if (len(sentence) >= MIN_LEFTOVER_CHARS and len(key) >= MIN_KEY_CHARS
+                    and re.sub(r"[-:=_]", "", key)):
                 found.append(sentence)
     return found
 # 파일이 없을 때의 지문 값(SHA-256 16진수와 겹치지 않는다).
@@ -318,7 +322,7 @@ class KnowledgeCompiler:
         return True
 
     def remove_source(self, source_key: str) -> bool:
-        """삭제된 원본의 기여분을 철회하고 `sources` 행을 지운다(계획 호출 없음).
+        """삭제된 원본의 기여분을 철회하고 `sources` 행을 지운다(계획 호출은 없고, 철회 병합 호출은 있을 수 있다).
 
         Args:
             source_key: raw_dir 기준 원본 키('/' 구분).
@@ -401,7 +405,7 @@ class KnowledgeCompiler:
                 task.rebuild = True
                 deletions.append(task)
             elif task.op is DocOp.RETRACT and self._is_empty_body(m.result.body):
-                # 다른 기여 원본이 없는 철회는 사용자가 직접 고친 문서뿐이다(명세 5.4절 개정):
+                # 다른 기여 원본이 없는 철회는 사용자가 손댄 적 있는 문서뿐이다(명세 5.4절 개정):
                 # 모델의 판단으로 사용자 글을 지우지 않도록 파일은 남기고 DB 기록만 지운다.
                 task.keep_file = not task.others
                 deletions.append(task)
@@ -531,7 +535,8 @@ class KnowledgeCompiler:
 
         다른 기여 원본이 있으면 철회. 유일한 기여 원본이면 디스크 본문과 DB `content`를
         strip 후 비교해 같거나 파일이 없으면(본문이 빈 파일 포함) 삭제, 다르면(사용자가 고침) 철회한다.
-        사용자가 손댄 적 있는 문서(`user_edited`)는 본문이 같아도 삭제하지 않고 철회한다.
+        사용자가 손댄 적 있는 문서(`user_edited`)는 본문이 같아도 삭제하지 않고 철회한다. 다만 본문의
+        모든 줄이 이 원본의 기여분에 있어 걷어내면 남을 것이 없으면(`_only_source_text`) 삭제한다.
         철회 작업에는 다른 기여 원본 목록(`others`)과 사용자 수정 여부(`edited`)를 담는다.
 
         Args:
@@ -555,13 +560,39 @@ class KnowledgeCompiler:
         db_body = row["content"] or ""
         edited = disk_body is not None and disk_body.strip() != db_body.strip()
         others = [p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
-        if not others and not edited and not row["user_edited"]:
+        if not others and not edited and (
+            not row["user_edited"] or self._only_source_text(db_body, retract)
+        ):
             return _DocTask(title, DocOp.DELETE, path, None, None, None, fingerprint=fingerprint)
         return _DocTask(title, DocOp.RETRACT, path, None,
                         disk_body if disk_body is not None else db_body, row["conflict_reason"],
                         frontmatter, retract, others, edited, fingerprint=fingerprint,
                         other_chars=self._other_chars(row, source_key),
                         user_edited=edited or bool(row["user_edited"]))
+
+    @staticmethod
+    def _only_source_text(body: str, retract: str) -> bool:
+        """문서 본문이 한 원본의 기여분만으로 이루어져 있는지 코드로 확인한다.
+
+        제목 줄을 뺀 본문의 모든 문장이 기여분에 있으면(링크 문법, 띄어쓰기, 목록·표·강조 기호의
+        차이는 무시) 참이다. 길이와 상관없이 모든 문장을 보므로 사용자가 쓴 짧은 메모도 남는 글로 센다.
+
+        Args:
+            body: 문서 본문.
+            retract: 그 원본의 기여분.
+
+        Returns:
+            기여분을 걷어내면 제목 외에 남는 글이 없으면 True.
+        """
+        source = _key(retract)
+        for line in body.split("\n"):
+            if line.lstrip().startswith("#"):
+                continue
+            for sentence in _SENTENCE_END.split(_LIST_MARKER.sub("", line)):
+                key = _key(sentence)
+                if re.sub(r"[-:=_]", "", key) and key not in source:
+                    return False
+        return True
 
     def _is_unchanged(self, title: str, content: str, previous: str | None) -> bool:
         """이 원본이 문서에 반영할 내용이 이전 기여분과 같아 병합할 필요가 없는지 확인한다.

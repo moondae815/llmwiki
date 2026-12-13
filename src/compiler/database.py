@@ -138,6 +138,10 @@ class WikiDatabase:
         self.conn.commit()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            # 잠금을 기다리는 사이 다른 연결이 이미 올렸다면 다시 표시하지 않는다.
+            if self.conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                self.conn.commit()
+                return
             columns = [row[1] for row in self.conn.execute("PRAGMA table_info(documents)")]
             if "user_edited" not in columns:
                 self.conn.execute(

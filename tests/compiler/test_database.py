@@ -260,3 +260,13 @@ def test_interrupted_v2_migration_can_be_resumed(tmp_path):
     assert again.get_document("A")["user_edited"] == 1
     again.close()
     assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == 3
+
+
+def test_migration_does_not_flag_again_when_another_opener_already_migrated(tmp_path):
+    path = str(tmp_path / "raced.db")
+    db = WikiDatabase(path)
+    db.upsert_document("New", "New.md", "# New", 1)       # 이미 v3에서 만든, 손대지 않은 문서
+    db.conn.commit()
+    db._migrate_v2_to_v3()                                # 버전을 2로 읽은 뒤 늦게 도착한 두 번째 연결
+    assert db.get_document("New")["user_edited"] == 0
+    db.close()

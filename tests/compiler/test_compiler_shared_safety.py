@@ -499,3 +499,44 @@ def test_unchanged_contribution_is_merged_when_the_file_body_is_empty(ws):
     llm = FakeLLM([plan(("RAG", "r1")), merged("# RAG\n\nr1")])
     assert ws.compiler(llm).compile_source("a.txt")
     assert llm.count("wiki_merge") == 1 and "r1" in read_wiki_file(_path(ws, "RAG")).body
+
+
+# ---- 10. 재검토에서 나온 문제 ----
+
+def test_flagged_page_holding_only_its_sources_text_is_deleted_without_the_model(ws):
+    # v2에서 올린 DB처럼 표시만 되어 있고 실제로는 원본 내용뿐인 문서는, 원본이 사라지면 그냥 지운다.
+    ws.write("a.txt", "a")
+    body = f"# X\n\n{SA}\n\n## 소제목\n\n- [[X|{SB}]]"
+    assert ws.compiler(FakeLLM([plan(("X", f"{SA}\n\n## 소제목\n\n- {SB}")), merged(body)])).compile_source("a.txt")
+    with ws.db.transaction():
+        ws.db.conn.execute("UPDATE documents SET user_edited = 1")
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    llm = FakeLLM([])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 0
+    assert not os.path.exists(_path(ws, "X")) and ws.db.get_document("X") is None
+
+
+def test_flagged_page_with_a_short_user_note_is_not_deleted_outright(ws):
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}\n\n확인함")])).compile_source("a.txt")
+    with ws.db.transaction():
+        ws.db.conn.execute("UPDATE documents SET user_edited = 1")
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    llm = FakeLLM([merged("# X\n\n확인함")])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 1 and "확인함" in read_wiki_file(_path(ws, "X")).body
+
+
+def test_table_separator_rows_are_not_compared_as_sentences(ws):
+    # 걷어낼 내용의 표 구분선(|---|---|)이 사용자 표의 구분선과 겹친다고 '남아 있다'고 보지 않는다.
+    ws.write("a.txt", "a")
+    table = "| 항목 이름 | 값 |\n| --- | --- | --- |\n| 청크 크기 설정 | 512 토큰 정도 |"
+    assert ws.compiler(FakeLLM([plan(("X", f"{SA}\n\n{table}")), merged(f"# X\n\n{SA}\n\n{table}")])).compile_source("a.txt")
+    doc = read_wiki_file(_path(ws, "X"))
+    mine = "| 사용자 표 머리 | 둘 | 셋 | 넷 |\n|---|---|---|---|\n| 하나 | 둘 | 셋 | 넷 |"
+    write_wiki_file(_path(ws, "X"), doc.frontmatter, f"{doc.body}\n\n{mine}")
+    ws.write("a.txt", "a2")
+    llm = FakeLLM([plan(("X", SA2)), merged(f"# X\n\n{SA2}\n\n{mine}")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert llm.count("wiki_merge") == 1
