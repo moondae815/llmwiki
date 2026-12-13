@@ -794,3 +794,85 @@ def test_near_mode_applies_only_up_to_the_word_limit():
     assert KnowledgeCompiler._only_source_text(f"# X\n\n{body}", source, near=True)
     body, source = pair(NEAR_COPY_MAX_WORDS + 1)
     assert not KnowledgeCompiler._only_source_text(f"# X\n\n{body}", source, near=True)
+
+
+# ---- 15. 알려진 한계 묶음: 머리말의 사용자 항목, 근사 비교의 메모리, 추적되지 않는 파일, 재시도 통계 ----
+
+def test_page_with_user_frontmatter_keys_is_not_deleted_with_its_source(ws, capsys):
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")])).compile_source("a.txt")
+    wiki_file = read_wiki_file(_path(ws, "X"))
+    write_wiki_file(_path(ws, "X"), {**wiki_file.frontmatter, "tags": ["내것"]}, wiki_file.body)
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    capsys.readouterr()
+    llm = FakeLLM([merged("# X")])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 1
+    assert read_wiki_file(_path(ws, "X")).frontmatter["tags"] == ["내것"]
+    assert "그대로 두었습니다" in capsys.readouterr().err
+
+
+def test_page_with_user_frontmatter_keys_is_merged_not_rewritten(ws):
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")])).compile_source("a.txt")
+    wiki_file = read_wiki_file(_path(ws, "X"))
+    write_wiki_file(_path(ws, "X"), {**wiki_file.frontmatter, "tags": ["내것"]}, wiki_file.body)
+    ws.write("a.txt", "a2")
+    llm = FakeLLM([plan(("X", SB)), merged(f"# X\n\n{SB}")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert "## 현재 본문" in llm.calls[-1]["user"] or SA in llm.calls[-1]["user"]
+    assert ws.db.get_document("X")["user_edited"] == 1
+    assert read_wiki_file(_path(ws, "X")).frontmatter["tags"] == ["내것"]
+
+
+def test_near_mode_memory_stays_small():
+    import tracemalloc
+
+    from src.compiler.core import KnowledgeCompiler
+
+    sentences = [" ".join(f"낱말{s}번{i}값은" for i in range(200)) + "." for s in range(60)]
+    source = "\n".join(sentences)
+    body = "# X\n\n" + "\n".join(s.replace("번0값은", "번0값", 1) for s in sentences)
+    tracemalloc.start()
+    try:
+        assert KnowledgeCompiler._only_source_text(body, source, near=True)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 * len(source.encode("utf-8"))
+
+
+def test_untracked_files_lists_wiki_files_the_database_does_not_know(ws):
+    ws.write("a.txt", "a")
+    compiler = ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")]))
+    assert compiler.compile_source("a.txt")
+    compiler.update_index_file()
+    assert compiler.untracked_files() == []
+    write_wiki_file(_path(ws, "남은_문서"), {"title": "남은_문서"}, "# 남은 문서\n\n글")
+    with open(os.path.join(ws.wiki_dir, "메모.txt"), "w", encoding="utf-8") as f:
+        f.write("md가 아님")
+    assert compiler.untracked_files() == ["남은_문서.md"]
+
+
+def test_stats_count_calls_retries_and_rejection_reasons(ws):
+    ws.write("a.txt", "a")
+    compiler = ws.compiler(FakeLLM([
+        plan(("X", f"{P1}\n\n{P2}\n\n{P3}")),
+        merged("# X"),                                   # 빈 본문 → 거부
+        RuntimeError("연결 끊김"),                       # 호출 오류
+        merged(f"# X\n\n{P1}\n\n{P2}\n\n{P3}"),
+    ]))
+    assert compiler.compile_source("a.txt")
+    stats = compiler.stats
+    assert (stats.calls, stats.attempts, stats.recovered, stats.failed) == (2, 4, 1, 0)
+    assert stats.rejections == {"빈 본문": 1, "호출 오류(RuntimeError)": 1}
+    text = "\n".join(stats.lines())
+    assert "호출 2회" in text and "시도 4회" in text and "빈 본문 1회" in text
+
+
+def test_stats_count_calls_that_never_succeed(ws):
+    ws.write("a.txt", "a")
+    compiler = ws.compiler(FakeLLM([{"wrong": 1}] * 3))
+    assert not compiler.compile_source("a.txt")
+    assert (compiler.stats.calls, compiler.stats.attempts, compiler.stats.failed) == (1, 3, 1)
+    assert compiler.stats.rejections == {"규격 불일치": 3}

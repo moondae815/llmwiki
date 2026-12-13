@@ -154,3 +154,49 @@ def test_normalize_headings_skips_tilde_fences() -> None:
 
     body = "# A\n\n~~~\n# A\n~~~"
     assert normalize_headings("A", body) == body
+
+
+# ---- 알려진 한계 묶음: 낱말 단위 라벨 비교, 이미지 문법, 코드 울타리 ----
+
+def test_label_names_title_compares_whole_words() -> None:
+    from src.compiler.titles import label_names_title
+
+    assert not label_names_title("RAID_구성", "AI", "")              # 낱말의 일부일 뿐이다
+    assert not label_names_title("벡터_데이터베이스", "이터", "")
+    assert label_names_title("청크_크기", "청크", "")
+    assert label_names_title("청크_크기", "청크 크기를", "")           # 끝 낱말에 조사가 붙음
+    assert label_names_title("RAG", "RAG 파이프라인", "")
+    assert label_names_title("LLM_위키_패턴", "위키 패턴", "")
+    assert label_names_title("벡터_데이터베이스", "벡터데이터베이스", "")  # 붙여 쓴 전체 제목
+
+
+def test_image_embeds_are_not_links() -> None:
+    from src.compiler.titles import link_pairs, rewrite_links
+
+    body = "![[그림.png]] 와 ![[A]] 그리고 [[a]]"
+    rewritten, targets = rewrite_links(body, ["A"], allowed=["A"])
+    assert rewritten == "![[그림.png]] 와 ![[A]] 그리고 [[A|a]]" and targets == ["A"]
+    assert link_pairs(body, ["A"]) == {("A", "a")}
+
+
+def test_code_fences_follow_the_fence_length_and_inline_runs() -> None:
+    from src.compiler.titles import rewrite_links
+
+    def same(body: str) -> bool:
+        return rewrite_links(body, ["A"], allowed=[]) == (body, [])
+
+    assert same("````\n```\n[[a]]\n```\n[[a]]\n````")            # 네 개짜리 블록 안의 세 개짜리 줄
+    assert same("~~~~\n~~~\n[[a]]\n~~~~")
+    assert same("문장 ``코드 ` [[a]]`` 끝")                           # 백틱 두 개짜리 인라인 코드
+    assert same("   ```\n[[a]]\n   ```")                            # 들여쓰기 세 칸까지
+    # 줄 맨 앞의 인라인 코드는 블록의 시작이 아니다: 뒤의 링크는 링크로 다룬다.
+    assert rewrite_links("```x``` 뒤의 [[a]]\n\n[[a]]", ["A"], allowed=[]) == ("```x``` 뒤의 a\n\na", [])
+    # 닫는 줄이 더 짧으면 블록이 끝나지 않는다.
+    assert same("````\n[[a]]\n```\n[[a]]")
+
+
+def test_normalize_headings_respects_long_fences() -> None:
+    from src.compiler.titles import normalize_headings
+
+    body = "# X\n\n````\n```\n# X\n```\n# X\n````\n\n## X\n\n끝"
+    assert normalize_headings("X", body) == "# X\n\n````\n```\n# X\n```\n# X\n````\n\n끝"

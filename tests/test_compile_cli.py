@@ -137,3 +137,21 @@ def test_run_allow_delete_all_replaces_with_new_files(ws, tmp_path):
     assert not os.path.exists(os.path.join(ws.wiki_dir, "A.md"))
     assert not os.path.exists(os.path.join(ws.wiki_dir, "B.md"))
     assert os.path.exists(os.path.join(ws.wiki_dir, "X.md"))
+
+
+def test_run_prints_llm_statistics_and_untracked_files(ws, capsys):
+    with open(os.path.join(ws.wiki_dir, "남은_문서.md"), "w", encoding="utf-8") as f:
+        f.write("# 남은 문서\n\n글")
+    ws.write("a.txt", "A")
+    llm = FakeLLM([plan(("A", "a")), {"wrong": 1}, merged("# A\n\na")])
+    assert run(ws.raw_dir, ws.wiki_dir, ws.db, llm, CompilerSettings()) == 0
+    out = capsys.readouterr()
+    assert "LLM 호출 2회" in out.out and "규격 불일치 1회" in out.out
+    assert "남은_문서.md" in out.err and "추적하지 않는" in out.err
+
+
+def test_run_without_changes_still_reports_untracked_files(ws, capsys):
+    with open(os.path.join(ws.wiki_dir, "남은_문서.md"), "w", encoding="utf-8") as f:
+        f.write("# 남은 문서\n\n글")
+    assert run(ws.raw_dir, ws.wiki_dir, ws.db, FakeLLM([]), CompilerSettings()) == 0
+    assert "남은_문서.md" in capsys.readouterr().err

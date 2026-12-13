@@ -49,6 +49,7 @@ def run(
         # 이전 실행이 중간에 끊겼으면 INDEX.md가 DB와 다를 수 있으므로 항상 다시 쓴다.
         compiler.update_index_file()
         print("변경 없음: 컴파일할 원본이 없습니다.")
+        _report_untracked(compiler)
         return 0
 
     known = db.list_source_paths()
@@ -75,6 +76,9 @@ def run(
 
     compiler.update_index_file()
     print(f"완료: 삭제 {len(scan.deleted)}개, 변경·신규 {len(scan.changed)}개 처리, 실패 {len(failed)}개")
+    for line in compiler.stats.lines():
+        print(line)
+    _report_untracked(compiler)
 
     if failed:
         print("\n=== 처리에 실패한 원본 (다음 실행에서 다시 시도됩니다) ===", file=sys.stderr)
@@ -82,6 +86,24 @@ def run(
             print(f"- {key}", file=sys.stderr)
         return 1
     return 0
+
+
+def _report_untracked(compiler: KnowledgeCompiler) -> None:
+    """위키 폴더에 있지만 컴파일러가 추적하지 않는 파일을 경고로 알린다.
+
+    Args:
+        compiler: 이번 실행의 컴파일러.
+
+    Returns:
+        None.
+    """
+    names = compiler.untracked_files()
+    if names:
+        print(
+            f"경고: 위키 폴더에 컴파일러가 추적하지 않는 파일이 {len(names)}개 있습니다 "
+            f"(목차와 뷰어에 나타나지 않습니다): {', '.join(names)}",
+            file=sys.stderr,
+        )
 
 
 def main() -> None:

@@ -21,6 +21,7 @@ from src.compiler.prompts import (
     build_plan_prompt,
 )
 from src.compiler.titles import (
+    InvalidTitleError,
     display_title,
     label_names_title,
     link_pairs,
@@ -33,6 +34,7 @@ from src.compiler.wiki_files import (
     WikiFile,
     WikiFileError,
     build_frontmatter,
+    has_user_keys,
     read_wiki_file,
     write_wiki_file,
 )
@@ -228,6 +230,54 @@ class SourceCompileError(Exception):
 class _InvalidResponse(ValueError):
     """LLM 응답이 규격은 맞지만 추가 검증을 통과하지 못했을 때 발생한다(재시도 대상)."""
 
+    def __init__(self, message: str, kind: str = "응답 검증") -> None:
+        """거부 이유와 통계용 분류를 담는다.
+
+        Args:
+            message: 거부 이유(다음 시도의 프롬프트에 덧붙인다).
+            kind: 통계에 쓸 짧은 분류 이름.
+        """
+        super().__init__(message)
+        self.kind = kind
+
+
+@dataclass
+class CompileStats:
+    """LLM 호출과 재시도의 누적 통계(실행 한 번 동안 컴파일러 하나가 모은다).
+
+    Attributes:
+        calls: 호출 수(계획·병합 호출 하나가 1, 재시도는 세지 않는다).
+        attempts: 실제로 보낸 요청 수(재시도 포함).
+        recovered: 한 번 이상 실패한 뒤 재시도로 성공한 호출 수.
+        failed: 모든 시도가 실패한 호출 수.
+        rejections: 실패한 시도의 이유별 횟수.
+    """
+
+    calls: int = 0
+    attempts: int = 0
+    recovered: int = 0
+    failed: int = 0
+    rejections: dict[str, int] = field(default_factory=dict)
+
+    def lines(self) -> list[str]:
+        """통계를 사람이 읽는 줄로 만든다.
+
+        Returns:
+            호출이 없었으면 빈 목록. 있었으면 호출·시도 수 한 줄과, 실패한 시도가 있을 때 이유별 횟수 한 줄.
+        """
+        if not self.calls:
+            return []
+        lines = [
+            f"LLM 호출 {self.calls}회(시도 {self.attempts}회): "
+            f"재시도 끝에 성공 {self.recovered}회, 끝내 실패 {self.failed}회"
+        ]
+        if self.rejections:
+            reasons = ", ".join(
+                f"{kind} {count}회" for kind, count in sorted(self.rejections.items(), key=lambda kv: (-kv[1], kv[0]))
+            )
+            lines.append(f"거부·오류 이유: {reasons}")
+        return lines
+
 
 class _SharedContentLost(_InvalidResponse):
     """직접 고치지 않은 공유 문서의 병합 결과에서 다른 기여 원본의 내용이 빠졌을 때 발생한다.
@@ -311,6 +361,7 @@ class KnowledgeCompiler:
         self.db = db
         self.llm = llm_client
         self.settings = settings
+        self.stats = CompileStats()
 
     # ---- 공개 API ----
 
@@ -365,6 +416,27 @@ class KnowledgeCompiler:
         with open(os.path.join(self.wiki_dir, "INDEX.md"), "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
 
+    def untracked_files(self) -> list[str]:
+        """위키 폴더에 있지만 DB가 모르는 마크다운 파일을 찾는다.
+
+        사용자가 손으로 만든 파일이거나, 원본이 사라진 뒤 지우지 않고 남겨 둔 파일이다(명세 5.4절).
+        이런 파일은 목차와 뷰어에 나타나지 않는다.
+
+        Returns:
+            파일 이름 목록(이름순). `INDEX.md`와 DB에 문서로 등록된 파일은 뺀다.
+        """
+        if not os.path.isdir(self.wiki_dir):
+            return []
+        tracked = {
+            f"{item['title']}.md".casefold() for item in self.db.list_catalog() if not item["is_placeholder"]
+        }
+        tracked.add("index.md")
+        return sorted(
+            name for name in os.listdir(self.wiki_dir)
+            if name.lower().endswith(".md") and name.casefold() not in tracked
+            and os.path.isfile(os.path.join(self.wiki_dir, name))
+        )
+
     # ---- 단계 ----
 
     def _compile(self, source_key: str) -> None:
@@ -417,8 +489,12 @@ class KnowledgeCompiler:
                 # 다른 기여 원본이 없는 철회는 사용자가 손댄 적 있는 문서뿐이다(명세 5.4절 개정):
                 # 모델의 판단으로 사용자 글을 지우지 않도록 파일은 남기고 DB 기록만 지운다.
                 # 단, 본문의 모든 줄이 이 원본의 기여분을 조금 고쳐 쓴 것뿐이면(코드도 남길 것이 없다고 보면) 지운다.
-                task.keep_file = not task.others and not self._only_source_text(
-                    task.current_body or "", task.retract or "", near=True, title=task.title
+                # 프론트매터에 사용자가 넣은 키가 있으면 본문이 원본의 내용뿐이어도 파일을 남긴다.
+                task.keep_file = not task.others and (
+                    has_user_keys(task.frontmatter)
+                    or not self._only_source_text(
+                        task.current_body or "", task.retract or "", near=True, title=task.title
+                    )
                 )
                 deletions.append(task)
             else:
@@ -519,7 +595,8 @@ class KnowledgeCompiler:
         op = DocOp.REVISE if retract is not None else DocOp.APPEND
         others = ([p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
                   if row is not None else [])
-        touched = bool(row and row["user_edited"])
+        # 사용자가 프론트매터에 넣은 키가 있는 문서도 손댄 문서로 본다(지우고 다시 만들지 않는다).
+        touched = bool(row and row["user_edited"]) or has_user_keys(frontmatter)
         has_disk_body = wiki_file is not None and bool(wiki_file.body.strip())
         # DB 행이 없는 파일은 사용자가 만든 문서이므로 직접 고친 문서로 본다.
         edited = has_disk_body and (
@@ -572,7 +649,8 @@ class KnowledgeCompiler:
         db_body = row["content"] or ""
         edited = disk_body is not None and disk_body.strip() != db_body.strip()
         others = [p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
-        if not others and not edited and (
+        user_keys = has_user_keys(frontmatter)
+        if not others and not edited and not user_keys and (
             not row["user_edited"] or self._only_source_text(db_body, retract, title=title)
         ):
             return _DocTask(title, DocOp.DELETE, path, None, None, None, fingerprint=fingerprint)
@@ -580,7 +658,7 @@ class KnowledgeCompiler:
                         disk_body if disk_body is not None else db_body, row["conflict_reason"],
                         frontmatter, retract, others, edited, fingerprint=fingerprint,
                         other_chars=self._other_chars(row, source_key),
-                        user_edited=edited or bool(row["user_edited"]))
+                        user_edited=edited or user_keys or bool(row["user_edited"]))
 
     @staticmethod
     def _only_source_text(body: str, retract: str, near: bool = False, title: str | None = None) -> bool:
@@ -617,7 +695,8 @@ class KnowledgeCompiler:
             source_sentences.extend(text for _, text in sentences)
 
         spaced_known: set[str] = set()  # 기여분의 문장을 낱말 사이 한 칸으로 적은 모양.
-        reduced: set[str] = set()  # 기여분의 문장에서 조사 하나를 뺀 모양. 처음 필요할 때 만든다.
+        # 기여분의 문장에서 조사 하나를 뺀 모양. 처음 필요할 때 만들고, 문장마다 낱말 수만큼 생기므로 해시만 보관한다.
+        reduced: set[int] = set()
 
         def known(key: str, text: str) -> bool:
             if key in known_text:
@@ -627,8 +706,8 @@ class KnowledgeCompiler:
             if not spaced_known:
                 for source in source_sentences:
                     spaced_known.add(" ".join(KnowledgeCompiler._words(source)))
-                    reduced.update(KnowledgeCompiler._without_one_particle(source))
-            return " ".join(KnowledgeCompiler._words(text)) in reduced or any(
+                    reduced.update(map(hash, KnowledgeCompiler._without_one_particle(source)))
+            return hash(" ".join(KnowledgeCompiler._words(text))) in reduced or any(
                 variant in spaced_known for variant in KnowledgeCompiler._without_one_particle(text)
             )
 
@@ -840,23 +919,26 @@ class KnowledgeCompiler:
         if task.op is DocOp.RETRACT:
             if task.others and task.user_edited and empty:
                 raise _InvalidResponse(
-                    f"철회 결과가 사용자가 직접 고친 공유 문서 '{task.title}'의 내용을 모두 지웁니다."
+                    f"철회 결과가 사용자가 직접 고친 공유 문서 '{task.title}'의 내용을 모두 지웁니다.",
+                    "빈 본문",
                 )
             if task.others and empty:
                 return result
         elif empty:
-            raise _InvalidResponse("병합 결과 본문에 제목 외의 내용이 없습니다.")
+            raise _InvalidResponse("병합 결과 본문에 제목 외의 내용이 없습니다.", "빈 본문")
         leftover = KnowledgeCompiler._leftover_retracted(task, body)
         if leftover:
             raise _InvalidResponse(
                 f"걷어낼 내용의 다음 문장이 결과에 그대로 남아 있습니다: '{leftover}'. "
-                "이 문장은 같은 원본의 옛 내용이므로 문서에서 제거해야 합니다."
+                "이 문장은 같은 원본의 옛 내용이므로 문서에서 제거해야 합니다.",
+                "걷어낼 문장이 남음",
             )
         current = task.current_body or ""
         if task.op is DocOp.APPEND and len(body) < APPEND_MIN_LENGTH_RATIO * len(current):
             raise _InvalidResponse(
                 f"병합 결과({len(body)}자)가 기존 본문({len(current)}자)의 "
-                f"{APPEND_MIN_LENGTH_RATIO:.0%} 미만입니다."
+                f"{APPEND_MIN_LENGTH_RATIO:.0%} 미만입니다.",
+                "추가 결과가 너무 짧음",
             )
         if (task.op in (DocOp.REVISE, DocOp.RETRACT) and task.other_chars
                 and len(body.strip()) < SHARED_MIN_LENGTH_RATIO * task.other_chars):
@@ -865,11 +947,12 @@ class KnowledgeCompiler:
                 f"{SHARED_MIN_LENGTH_RATIO:.0%} 미만입니다(다른 원본의 내용 유실)."
             )
             if not task.user_edited:
-                raise _SharedContentLost(detail)
+                raise _SharedContentLost(detail, "공유 문서 결과가 너무 짧음")
             raise _InvalidResponse(
                 f"{detail} 사용자가 직접 고친 문서 '{task.title}'는 자동으로 다시 만들지 않습니다. "
                 f"문서에 다른 원본({', '.join(task.others)})의 내용을 직접 보충하거나, "
-                f"그 원본 파일을 수정해 다시 컴파일되게 한 뒤 다시 실행하세요."
+                f"그 원본 파일을 수정해 다시 컴파일되게 한 뒤 다시 실행하세요.",
+                "공유 문서 결과가 너무 짧음",
             )
         lost = KnowledgeCompiler._lost_kept(task, body)
         if lost:
@@ -879,15 +962,16 @@ class KnowledgeCompiler:
                 "새 내용과 모순되면 둘 다 남기고 모순으로 표시하세요."
             )
             if task.op in (DocOp.REVISE, DocOp.RETRACT) and not task.user_edited:
-                raise _SharedContentLost(detail)
-            raise _InvalidResponse(detail)
+                raise _SharedContentLost(detail, "다른 원본의 문장이 사라짐")
+            raise _InvalidResponse(detail, "다른 원본의 문장이 사라짐")
         missing, total = KnowledgeCompiler._missing_added(task, body)
         allowed = max(int(ADD_MAX_MISSING_RATIO * total), 1 if total >= ADD_MIN_SENTENCES_FOR_SLACK else 0)
         if len(missing) > allowed:
             raise _InvalidResponse(
                 f"새로 반영할 내용의 문장 {total}개 가운데 {len(missing)}개가 결과에서 빠졌습니다. "
                 f"빠진 문장: {' / '.join(repr(s) for s in missing)}. "
-                "새로 반영할 내용은 소제목과 목록을 포함해 빠짐없이 문서에 넣어야 합니다."
+                "새로 반영할 내용은 소제목과 목록을 포함해 빠짐없이 문서에 넣어야 합니다.",
+                "새 내용이 빠짐",
             )
         return result
 
@@ -984,23 +1068,50 @@ class KnowledgeCompiler:
         last_error: Exception | None = None
         errors: list[Exception] = []
         feedback = ""
+        self.stats.calls += 1
         for _ in range(attempts):
+            self.stats.attempts += 1
             try:
                 raw = self.llm.complete_json(
                     system, user + feedback, model.model_json_schema(), schema_name
                 )
-                return check(model.model_validate(raw))
+                checked = check(model.model_validate(raw))
+                if errors:
+                    self.stats.recovered += 1
+                return checked
             except Exception as e:  # LLM 통신 오류와 응답 검증 실패를 모두 재시도한다.
                 last_error = e
                 errors.append(e)
+                kind = self._rejection_kind(e)
+                self.stats.rejections[kind] = self.stats.rejections.get(kind, 0) + 1
                 if isinstance(e, (_InvalidResponse, ValidationError)):
                     feedback = (
                         f"\n\n## 이전 응답이 거부된 이유\n{e}\n"
                         "이 문제를 고쳐서 다시 응답하세요."
                     )
+        self.stats.failed += 1
         raise SourceCompileError(
             f"{label} 호출이 {attempts}회 모두 실패했습니다: {last_error}", errors
         ) from last_error
+
+    @staticmethod
+    def _rejection_kind(error: Exception) -> str:
+        """실패한 시도를 통계용 이유로 분류한다.
+
+        Args:
+            error: 시도에서 난 예외.
+
+        Returns:
+            검증 거부는 그 분류, 규격 불일치·잘못된 제목은 고정된 이름, 그 밖(통신 오류, 잘리거나
+            JSON이 아닌 응답)은 예외 종류를 붙인 '호출 오류'.
+        """
+        if isinstance(error, _InvalidResponse):
+            return error.kind
+        if isinstance(error, ValidationError):
+            return "규격 불일치"
+        if isinstance(error, InvalidTitleError):
+            return "잘못된 제목"
+        return f"호출 오류({type(error).__name__})"
 
     def _apply(
         self,

@@ -72,6 +72,18 @@ def read_wiki_file(path: str) -> WikiFile | None:
     return WikiFile({}, text.strip())
 
 
+def has_user_keys(frontmatter: dict[str, Any]) -> bool:
+    """프론트매터에 컴파일러가 관리하지 않는(사용자가 넣은) 키가 있는지 확인한다.
+
+    Args:
+        frontmatter: 위키 파일에서 읽은 프론트매터.
+
+    Returns:
+        `title`, `summary`, `sources`, `conflict`, `conflict_reason` 밖의 키가 하나라도 있으면 True.
+    """
+    return any(key not in _COMPILER_KEYS for key in frontmatter)
+
+
 def build_frontmatter(
     existing: dict[str, Any],
     title: str,

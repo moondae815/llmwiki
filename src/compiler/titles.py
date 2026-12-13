@@ -7,19 +7,81 @@ from typing import Callable, Iterable
 MAX_TITLE_LENGTH = 100
 _FORBIDDEN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _WHITESPACE = re.compile(r"\s+")
-_LINK_PATTERN = re.compile(r"\[\[([^\]]+)\]\]")
-# 코드 블록(``` 또는 ~~~, 닫히지 않으면 끝까지)과 인라인 코드. 이 안의 `[[...]]`는 위키링크가 아니다.
-_CODE = re.compile(r"(?ms)^[ \t]*(```|~~~).*?(?:^[ \t]*\1[^\n]*$|\Z)|`[^`\n]+`")
+# 앞에 `!`가 붙은 `![[그림.png]]`는 끼워 넣기(이미지 등)이므로 위키링크로 다루지 않는다.
+_LINK_PATTERN = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# 인라인 코드: 같은 개수의 백틱으로 열고 닫는다. 빈 줄을 넘지 않는다.
+_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)((?:[^\n]|\n(?![ \t]*\n))+?)(?<!`)\1(?!`)")
+
+
+def fence_open(line: str) -> tuple[str, int] | None:
+    """한 줄이 코드 블록을 여는 울타리인지 확인한다.
+
+    Args:
+        line: 본문의 한 줄.
+
+    Returns:
+        울타리이면 (울타리 글자, 길이), 아니면 None. 들여쓰기는 세 칸까지이고, 백틱 울타리의
+        같은 줄에 백틱이 더 있으면 인라인 코드이므로 울타리가 아니다.
+    """
+    match = _FENCE_OPEN.match(line)
+    if match is None:
+        return None
+    run = match.group(1)
+    if run[0] == "`" and "`" in match.group(2):
+        return None
+    return run[0], len(run)
+
+
+def fence_close(line: str, char: str, length: int) -> bool:
+    """한 줄이 열린 코드 블록을 닫는 울타리인지 확인한다.
+
+    Args:
+        line: 본문의 한 줄.
+        char: 여는 울타리의 글자(백틱 또는 `~`).
+        length: 여는 울타리의 길이.
+
+    Returns:
+        같은 글자만으로 된, 여는 울타리 이상 길이의 줄(들여쓰기 세 칸까지)이면 True.
+    """
+    stripped = line.strip()
+    indent = len(line) - len(line.lstrip(" "))
+    return indent <= 3 and len(stripped) >= length and set(stripped) == {char}
+
+
+def _code_spans(body: str) -> list[tuple[int, int]]:
+    """본문에서 코드 블록과 인라인 코드가 차지하는 구간을 찾는다(닫히지 않은 블록은 끝까지)."""
+    spans: list[tuple[int, int]] = []
+    fences: list[tuple[int, int]] = []
+    fence: tuple[str, int] | None = None
+    start = offset = 0
+    for line in body.split("\n"):
+        if fence is None:
+            fence = fence_open(line)
+            start = offset
+        elif fence_close(line, *fence):
+            fences.append((start, offset + len(line)))
+            fence = None
+        offset += len(line) + 1
+    if fence is not None:
+        fences.append((start, len(body)))
+    pos = 0
+    for begin, end in [*fences, (len(body), len(body))]:
+        spans.extend((pos + m.start(), pos + m.end()) for m in _INLINE_CODE.finditer(body[pos:begin]))
+        if begin < end:
+            spans.append((begin, end))
+        pos = end
+    return spans
 
 
 def _sub_links(replace: Callable[[re.Match[str]], str], body: str) -> str:
     """코드 블록과 인라인 코드를 뺀 부분에서만 위키링크를 `replace`로 바꾼다."""
     parts: list[str] = []
     pos = 0
-    for code in _CODE.finditer(body):
-        parts.append(_LINK_PATTERN.sub(replace, body[pos:code.start()]))
-        parts.append(code.group(0))
-        pos = code.end()
+    for begin, end in _code_spans(body):
+        parts.append(_LINK_PATTERN.sub(replace, body[pos:begin]))
+        parts.append(body[begin:end])
+        pos = end
     parts.append(_LINK_PATTERN.sub(replace, body[pos:]))
     return "".join(parts)
 _RESERVED_NAMES = frozenset(
@@ -143,18 +205,17 @@ def normalize_headings(title: str, body: str) -> str:
         rest = ["", *lines[first:]]
     key = _heading_key(title)
     kept: list[str] = []
-    fence = ""
+    fence: tuple[str, int] | None = None
     skip_blank = False
     for line in rest:
-        marker = line.lstrip()[:3]
-        if not fence and marker in ("```", "~~~"):
-            fence = marker
-        elif fence and marker == fence:
-            fence = ""
+        if fence is None:
+            fence = fence_open(line)
+        elif fence_close(line, *fence):
+            fence = None
             kept.append(line)
             skip_blank = False
             continue
-        in_fence = bool(fence)
+        in_fence = fence is not None
         if skip_blank and not line.strip():
             skip_blank = False
             continue
@@ -172,11 +233,48 @@ def _name_key(text: str) -> str:
     return re.sub(r"[\s_]+", "", unicodedata.normalize("NFC", text)).lower()
 
 
+_LABEL_PARTICLES = ("으로", "에서", "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과")
+
+
+def _name_words(text: str) -> list[str]:
+    """이름 비교용으로 공백·밑줄에서 나눈 소문자 낱말 목록을 만든다."""
+    return [w for w in re.split(r"[\s_]+", unicodedata.normalize("NFC", text).lower()) if w]
+
+
+def _same_word(title_word: str, label_word: str) -> bool:
+    """표시 글자의 낱말이 제목의 낱말과 같거나, 거기에 조사 하나가 붙은 것인지 확인한다."""
+    return label_word == title_word or any(
+        label_word == title_word + particle for particle in _LABEL_PARTICLES
+    )
+
+
+def _words_within(inner: list[str], outer: list[str], label_is_inner: bool) -> bool:
+    """`inner`의 낱말들이 `outer` 안에 순서대로 이어서 들어 있는지 확인한다.
+
+    Args:
+        inner: 짧은 쪽 낱말 목록.
+        outer: 긴 쪽 낱말 목록.
+        label_is_inner: `inner`가 표시 글자 쪽이면 True(조사가 붙을 수 있는 쪽을 알기 위해).
+
+    Returns:
+        `outer`의 어느 자리에서든 `inner`가 낱말 단위로 맞으면 True.
+    """
+    if not inner or len(inner) > len(outer):
+        return False
+    for start in range(len(outer) - len(inner) + 1):
+        window = outer[start:start + len(inner)]
+        pairs = zip(window, inner) if label_is_inner else zip(inner, window)
+        if all(_same_word(title_word, label_word) for title_word, label_word in pairs):
+            return True
+    return False
+
+
 def label_names_title(title: str, label: str, target_body: str) -> bool:
     """링크의 표시 글자가 대상 문서를 이름으로 가리키는지 판단한다.
 
-    다음 가운데 하나면 참이다: 표시 글자와 제목이 같거나 한쪽이 다른 쪽에 들어 있다
-    (공백·밑줄·대소문자 무시, 표시 글자는 두 글자 이상), 또는 대상 문서 본문에서 제목 바로 뒤
+    다음 가운데 하나면 참이다: 표시 글자와 제목이 같다(공백·밑줄·대소문자 무시). 표시 글자가 두 글자
+    이상이고, 공백·밑줄로 나눈 낱말 단위로 한쪽이 다른 쪽에 이어서 들어 있다(표시 글자의 낱말에 조사가
+    붙은 것은 같은 낱말로 본다. 낱말의 일부일 뿐인 'AI'와 'RAID_구성'은 해당하지 않는다). 또는 대상 문서 본문에서 제목 바로 뒤
     괄호 안에 쉼표로 나열된 별칭 가운데 하나다(예: '검색 증강 생성(RAG, …)'의 'RAG'. 제목이
     `**굵게**` 표시된 경우도 인정한다).
 
@@ -193,7 +291,10 @@ def label_names_title(title: str, label: str, target_body: str) -> bool:
         return True
     if len(shown) < 2 or not name:
         return False
-    if shown in name or name in shown:
+    title_words, label_words = _name_words(title), _name_words(label)
+    if _words_within(label_words, title_words, label_is_inner=True) or _words_within(
+        title_words, label_words, label_is_inner=False
+    ):
         return True
     pattern = re.compile(
         r"[\s_]*".join(re.escape(ch) for ch in name) + r"[\s*_`]*[(（]([^)）]*)[)）]", re.IGNORECASE
