@@ -273,14 +273,14 @@ def test_failed_retraction_keeps_source_row(ws, capsys):
 
 def test_orphan_placeholder_removed_when_last_link_goes(ws):
     # 사용자가 A에 직접 쓴 [[Ghost]] 링크가 다음 병합에서 자리표시가 된다.
-    # a.txt 삭제 → A 삭제 → Ghost 자리표시도 삭제
+    # a.txt 삭제 → 사용자가 손댄 A는 파일을 남기고 추적만 그만둔다 → Ghost 자리표시는 삭제
     _compile(ws, "a.txt", "a 원본", [plan(("A", "a")), merged("# A\n\na")])
     _edit_body(_path(ws, "A"), "\n\n[[Ghost]]")
     _compile(ws, "a.txt", "a 원본 수정", [plan(("A", "a2")), merged("# A\n\na2\n\n[[Ghost]]")])
     assert ws.db.get_document("Ghost")["is_placeholder"] == 1
-    assert ws.compiler(FakeLLM([])).remove_source("a.txt") is True
+    assert ws.compiler(FakeLLM([merged("# A")])).remove_source("a.txt") is True
     assert ws.db.get_document("A") is None and ws.db.get_document("Ghost") is None
-    assert not os.path.exists(_path(ws, "A"))
+    assert os.path.exists(_path(ws, "A"))
 
 
 def test_remove_unknown_source_is_noop(ws):

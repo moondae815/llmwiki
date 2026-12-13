@@ -131,9 +131,18 @@ class WikiDatabase:
 
         v2에는 사용자가 문서에 손댄 적이 있는지 기록이 없으므로, 기존 문서는 모두 손댄 것으로
         표시한다(새 내용만으로 다시 쓰지 않고 병합하게 되어 사용자 글을 잃지 않는다).
+
+        열 추가·표시·버전 기록을 트랜잭션 하나로 묶는다. 열이 이미 있는데 버전만 2인 DB(중간에
+        끊긴 경우)도 다시 실행하면 마저 올라간다.
         """
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
         try:
-            self.conn.execute("ALTER TABLE documents ADD COLUMN user_edited INTEGER NOT NULL DEFAULT 0")
+            columns = [row[1] for row in self.conn.execute("PRAGMA table_info(documents)")]
+            if "user_edited" not in columns:
+                self.conn.execute(
+                    "ALTER TABLE documents ADD COLUMN user_edited INTEGER NOT NULL DEFAULT 0"
+                )
             self.conn.execute("UPDATE documents SET user_edited = 1")
             self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self.conn.commit()

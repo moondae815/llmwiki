@@ -400,3 +400,102 @@ def test_alias_link_to_a_page_written_in_the_same_run_is_kept(ws):
     ])
     assert ws.compiler(llm).compile_source("a.txt")
     assert "[[검색_증강_생성|RAG]]" in read_wiki_file(_path(ws, "청킹")).body
+
+
+# ---- 9. 독립 검토에서 나온 문제 ----
+
+SA = "A 원본이 기여한 문장입니다."
+SB = "B 원본이 기여한 문장입니다."
+SC = "C 원본이 기여한 문장입니다."
+SA2 = "A 원본이 새로 고친 문장입니다."
+USER = "사용자가 직접 쓴 문단입니다."
+
+
+def _shared_with_merged_user_text(ws: Any) -> None:
+    """a·b가 기여한 문서에 사용자가 글을 쓰고, c의 추가 병합으로 그 글이 DB 본문에 들어간 상태를 만든다."""
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")])).compile_source("a.txt")
+    ws.write("b.txt", "b")
+    assert ws.compiler(FakeLLM([plan(("X", SB)), merged(f"# X\n\n{SA}\n\n{SB}")])).compile_source("b.txt")
+    doc = read_wiki_file(_path(ws, "X"))
+    write_wiki_file(_path(ws, "X"), doc.frontmatter, f"{doc.body}\n\n{USER}")
+    ws.write("c.txt", "c")
+    assert ws.compiler(FakeLLM([plan(("X", SC)), merged(f"# X\n\n{SA}\n\n{SB}\n\n{USER}\n\n{SC}")])).compile_source("c.txt")
+    assert ws.db.get_document("X")["user_edited"] == 1
+
+
+def test_page_with_merged_user_text_is_never_deleted_for_rebuild(ws, capsys):
+    _shared_with_merged_user_text(ws)
+    before = _bytes(_path(ws, "X"))
+    ws.write("a.txt", "a2")
+    bad = merged(f"# X\n\n{SA2}\n\n{USER}\n\n{SC}")          # b의 문장이 사라짐
+    llm = FakeLLM([plan(("X", SA2))] + [bad] * 3)
+    assert ws.compiler(llm).compile_source("a.txt") is False
+    assert _bytes(_path(ws, "X")) == before and ws.db.get_document("X") is not None
+
+
+def test_empty_shared_retract_is_rejected_for_page_with_merged_user_text(ws):
+    _shared_with_merged_user_text(ws)
+    before = _bytes(_path(ws, "X"))
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    llm = FakeLLM([merged("# X")] * 3)
+    assert ws.compiler(llm).remove_source("a.txt") is False
+    assert _bytes(_path(ws, "X")) == before
+
+
+def test_sole_source_page_with_merged_user_text_is_not_deleted_with_its_source(ws):
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")])).compile_source("a.txt")
+    doc = read_wiki_file(_path(ws, "X"))
+    write_wiki_file(_path(ws, "X"), doc.frontmatter, f"{doc.body}\n\n{USER}")
+    ws.write("a.txt", "a2")
+    assert ws.compiler(FakeLLM([plan(("X", SA2)), merged(f"# X\n\n{SA2}\n\n{USER}")])).compile_source("a.txt")
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    llm = FakeLLM([merged(f"# X\n\n{USER}")])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 1
+    body = read_wiki_file(_path(ws, "X")).body
+    assert USER in body and SA2 not in body
+
+
+def test_rebuild_needs_every_attempt_to_lose_shared_content(ws):
+    # 시도마다 거부 이유가 섞이면 문서를 지우지 않고 원본을 실패시킨다.
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")])).compile_source("a.txt")
+    ws.write("b.txt", "b")
+    assert ws.compiler(FakeLLM([plan(("X", SB)), merged(f"# X\n\n{SA}\n\n{SB}")])).compile_source("b.txt")
+    before = _bytes(_path(ws, "X"))
+    ws.write("a.txt", "a2")
+    leftover = merged(f"# X\n\n{SA}\n\n{SA2}\n\n{SB}")
+    lost = merged(f"# X\n\n{SA2}")
+    llm = FakeLLM([plan(("X", SA2)), leftover, lost, lost])
+    assert ws.compiler(llm).compile_source("a.txt") is False
+    assert _bytes(_path(ws, "X")) == before
+
+
+def test_one_missing_sentence_in_three_is_allowed_but_not_one_in_two(ws):
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", f"{P1}\n\n{P2}\n\n{P3}")), merged(f"# X\n\n{P1}\n\n{P2}")])).compile_source("a.txt")
+    ws.write("b.txt", "b")
+    llm = FakeLLM([plan(("Y", f"{P1}\n\n{P2}"))] + [merged(f"# Y\n\n{P1}")] * 3)
+    assert ws.compiler(llm).compile_source("b.txt") is False
+
+
+def test_table_rows_and_emphasis_may_be_reformatted(ws):
+    ws.write("a.txt", "a")
+    add = "| 항목 | 값 |\n|---|---|\n|청크 크기|512 토큰 정도|\n\n핵심은 문맥 보존이라는 점이다."
+    body = "# X\n\n| 항목 | 값 |\n| --- | --- |\n| 청크 크기 | 512 토큰 정도 |\n\n**핵심**은 문맥 보존이라는 점이다."
+    llm = FakeLLM([plan(("X", add)), merged(body)])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert llm.count("wiki_merge") == 1
+
+
+def test_unchanged_contribution_is_merged_when_the_file_body_is_empty(ws):
+    ws.write("a.txt", "v1")
+    assert ws.compiler(FakeLLM([plan(("RAG", "r1")), merged("# RAG\n\nr1")])).compile_source("a.txt")
+    doc = read_wiki_file(_path(ws, "RAG"))
+    write_wiki_file(_path(ws, "RAG"), doc.frontmatter, "")
+    ws.write("a.txt", "v2")
+    llm = FakeLLM([plan(("RAG", "r1")), merged("# RAG\n\nr1")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert llm.count("wiki_merge") == 1 and "r1" in read_wiki_file(_path(ws, "RAG")).body

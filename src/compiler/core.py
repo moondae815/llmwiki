@@ -42,7 +42,8 @@ APPEND_MIN_LENGTH_RATIO = 0.5
 SHARED_MIN_LENGTH_RATIO = 0.3
 MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
-ADD_MIN_SENTENCE_RATIO = 0.8  # 새로 반영할 내용의 문장 가운데 병합 결과에 그대로 있어야 하는 최소 비율.
+ADD_MAX_MISSING_RATIO = 0.2  # 새로 반영할 내용의 문장 가운데 병합 결과에서 빠져도 되는 최대 비율.
+ADD_MIN_SENTENCES_FOR_SLACK = 3  # 문장이 이 수 이상이면 비율과 상관없이 한 문장까지는 빠져도 된다.
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _WIKILINK = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]*))?\]\]")
 
@@ -58,6 +59,18 @@ def _plain(text: str) -> str:
     """
     text = _WIKILINK.sub(lambda m: m.group(2) or m.group(1), text)
     return " ".join(text.replace("_", " ").split())
+
+
+def _key(text: str) -> str:
+    """문장이 본문에 있는지 비교할 때 쓰는 열쇠: `_plain`에 더해 모든 공백과 표·강조 기호(세로줄, 별표, 백틱)를 없앤다.
+
+    Args:
+        text: 정규화할 글.
+
+    Returns:
+        띄어쓰기와 표 칸 구분·강조 표시의 차이가 사라진 글.
+    """
+    return re.sub(r"[\s|*`]+", "", _plain(text))
 
 
 def _sentences(text: str) -> list[str]:
@@ -182,7 +195,21 @@ class JsonLLM(Protocol):
 
 
 class SourceCompileError(Exception):
-    """원본 하나의 컴파일이 실패했을 때 발생한다(아무것도 반영되지 않음)."""
+    """원본 하나의 컴파일이 실패했을 때 발생한다(아무것도 반영되지 않음).
+
+    Attributes:
+        errors: 호출을 여러 번 시도했다면 시도마다의 실패 원인(시도 순서).
+    """
+
+    def __init__(self, message: str, errors: list[Exception] | None = None) -> None:
+        """실패 메시지와 시도별 실패 원인을 담는다.
+
+        Args:
+            message: 실패 메시지.
+            errors: 시도마다의 실패 원인(없으면 빈 목록).
+        """
+        super().__init__(message)
+        self.errors: list[Exception] = list(errors or [])
 
 
 class _InvalidResponse(ValueError):
@@ -504,6 +531,7 @@ class KnowledgeCompiler:
 
         다른 기여 원본이 있으면 철회. 유일한 기여 원본이면 디스크 본문과 DB `content`를
         strip 후 비교해 같거나 파일이 없으면(본문이 빈 파일 포함) 삭제, 다르면(사용자가 고침) 철회한다.
+        사용자가 손댄 적 있는 문서(`user_edited`)는 본문이 같아도 삭제하지 않고 철회한다.
         철회 작업에는 다른 기여 원본 목록(`others`)과 사용자 수정 여부(`edited`)를 담는다.
 
         Args:
@@ -527,7 +555,7 @@ class KnowledgeCompiler:
         db_body = row["content"] or ""
         edited = disk_body is not None and disk_body.strip() != db_body.strip()
         others = [p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
-        if not others and not edited:
+        if not others and not edited and not row["user_edited"]:
             return _DocTask(title, DocOp.DELETE, path, None, None, None, fingerprint=fingerprint)
         return _DocTask(title, DocOp.RETRACT, path, None,
                         disk_body if disk_body is not None else db_body, row["conflict_reason"],
@@ -544,11 +572,12 @@ class KnowledgeCompiler:
             previous: 이 원본의 이전 기여분(없으면 None).
 
         Returns:
-            공백 차이를 빼고 같고 위키 파일이 디스크에 있으면 True.
+            공백 차이를 빼고 같고, 본문이 있는 위키 파일이 디스크에 있으면 True.
         """
         if previous is None or " ".join(previous.split()) != " ".join(content.split()):
             return False
-        return os.path.exists(wiki_path(self.wiki_dir, title))
+        wiki_file = read_wiki_file(wiki_path(self.wiki_dir, title))
+        return wiki_file is not None and bool(wiki_file.body.strip())
 
     def _other_contents(self, task: _DocTask, source_key: str) -> list[str]:
         """병합 호출에 '반드시 유지'로 알려 줄 다른 원본들의 기여분을 구한다(추가·개정·철회 모두).
@@ -613,6 +642,7 @@ class KnowledgeCompiler:
         Returns:
             병합 결과. 직접 고치지 않은 공유 문서에서 모든 시도가 다른 원본의 내용을
             지키지 못했으면 None(호출한 쪽이 문서를 지우고 기여 원본들을 다시 컴파일한다).
+            실패 이유가 시도마다 섞여 있으면 문서를 지우지 않고 예외를 올린다.
 
         Raises:
             SourceCompileError: 그 밖의 이유로 모든 시도가 실패했을 때.
@@ -627,7 +657,8 @@ class KnowledgeCompiler:
                 lambda r: self._check_merge(task, r),
             )
         except SourceCompileError as e:
-            if isinstance(e.__cause__, _SharedContentLost):
+            # 문서를 지우고 다시 만드는 것은 모든 시도가 같은 이유(다른 원본의 내용 유실)로 실패했을 때뿐이다.
+            if e.errors and all(isinstance(err, _SharedContentLost) for err in e.errors):
                 return None
             raise
         return _MergedDoc(task, result)
@@ -642,8 +673,9 @@ class KnowledgeCompiler:
         - 철회: 빈 본문이 유효하다. 단, 다른 기여 원본이 남은 문서를 사용자가 직접 고쳤다면
           빈 결과는 잘못된 응답이다(명세 5.4절 개정).
         - 추가: 결과가 기존 본문 길이의 `APPEND_MIN_LENGTH_RATIO` 미만이면 잘못된 응답이다.
-        - 생성·추가·개정: 새로 반영할 내용의 문장 가운데 결과에 그대로 있는 비율이
-          `ADD_MIN_SENTENCE_RATIO` 미만이면 잘못된 응답이다.
+        - 생성·추가·개정: 새로 반영할 내용의 문장 가운데 결과에서 빠진 것이 `ADD_MAX_MISSING_RATIO`를
+          넘으면 잘못된 응답이다(문장이 `ADD_MIN_SENTENCES_FOR_SLACK`개 이상이면 한 문장은 허용).
+        - 사용자가 손댄 적 있는 문서(`user_edited`)는 어떤 경우에도 지우고 다시 만들지 않는다.
         - 모든 병합: 다른 원본이 기여한 문장이 병합 전 본문에 있었는데 결과에서 사라지면 잘못된 응답이다.
           개정·철회에서 직접 고치지 않은 문서라면 이것도 `_SharedContentLost`로 알린다.
         - 개정·철회: 다른 기여 원본이 있으면 결과가 그 기여분 길이 합의
@@ -667,7 +699,7 @@ class KnowledgeCompiler:
         body = result.body
         empty = KnowledgeCompiler._is_empty_body(body)
         if task.op is DocOp.RETRACT:
-            if task.others and task.edited and empty:
+            if task.others and task.user_edited and empty:
                 raise _InvalidResponse(
                     f"철회 결과가 사용자가 직접 고친 공유 문서 '{task.title}'의 내용을 모두 지웁니다."
                 )
@@ -693,7 +725,7 @@ class KnowledgeCompiler:
                 f"병합 결과({len(body.strip())}자)가 다른 기여 원본들의 기여분({task.other_chars}자)의 "
                 f"{SHARED_MIN_LENGTH_RATIO:.0%} 미만입니다(다른 원본의 내용 유실)."
             )
-            if not task.edited:
+            if not task.user_edited:
                 raise _SharedContentLost(detail)
             raise _InvalidResponse(
                 f"{detail} 사용자가 직접 고친 문서 '{task.title}'는 자동으로 다시 만들지 않습니다. "
@@ -707,11 +739,12 @@ class KnowledgeCompiler:
                 "이 문장은 다른 원본의 내용이므로 고치거나 지우지 말고 그대로 남겨야 합니다. "
                 "새 내용과 모순되면 둘 다 남기고 모순으로 표시하세요."
             )
-            if task.op in (DocOp.REVISE, DocOp.RETRACT) and not task.edited:
+            if task.op in (DocOp.REVISE, DocOp.RETRACT) and not task.user_edited:
                 raise _SharedContentLost(detail)
             raise _InvalidResponse(detail)
         missing, total = KnowledgeCompiler._missing_added(task, body)
-        if total and (total - len(missing)) < ADD_MIN_SENTENCE_RATIO * total:
+        allowed = max(int(ADD_MAX_MISSING_RATIO * total), 1 if total >= ADD_MIN_SENTENCES_FOR_SLACK else 0)
+        if len(missing) > allowed:
             raise _InvalidResponse(
                 f"새로 반영할 내용의 문장 {total}개 가운데 {len(missing)}개가 결과에서 빠졌습니다. "
                 f"빠진 문장: {' / '.join(repr(s) for s in missing)}. "
@@ -737,10 +770,10 @@ class KnowledgeCompiler:
         """
         if task.op not in (DocOp.REVISE, DocOp.RETRACT) or not task.retract:
             return None
-        keep = _plain("\n".join([task.add or "", *task.other_contents]))
-        result = _plain(body)
+        keep = _key("\n".join([task.add or "", *task.other_contents]))
+        result = _key(body)
         for sentence in _sentences(task.retract):
-            if sentence not in keep and sentence in result:
+            if _key(sentence) not in keep and _key(sentence) in result:
                 return sentence
         return None
 
@@ -758,8 +791,8 @@ class KnowledgeCompiler:
             (결과에 없는 문장 목록, 검사한 문장 수). 새로 반영할 내용이 없으면 ([], 0).
         """
         sentences = _sentences(task.add or "")
-        result = _plain(body)
-        return [s for s in sentences if s not in result], len(sentences)
+        result = _key(body)
+        return [s for s in sentences if _key(s) not in result], len(sentences)
 
     @staticmethod
     def _lost_kept(task: _DocTask, body: str) -> str | None:
@@ -778,11 +811,11 @@ class KnowledgeCompiler:
         """
         if not task.other_contents or not task.current_body:
             return None
-        before = _plain(task.current_body)
-        result = _plain(body)
+        before = _key(task.current_body)
+        result = _key(body)
         for content in task.other_contents:
             for sentence in _sentences(content):
-                if sentence in before and sentence not in result:
+                if _key(sentence) in before and _key(sentence) not in result:
                     return sentence
         return None
 
@@ -810,6 +843,7 @@ class KnowledgeCompiler:
             )
         attempts = 1 + self.settings.max_retries
         last_error: Exception | None = None
+        errors: list[Exception] = []
         feedback = ""
         for _ in range(attempts):
             try:
@@ -819,13 +853,14 @@ class KnowledgeCompiler:
                 return check(model.model_validate(raw))
             except Exception as e:  # LLM 통신 오류와 응답 검증 실패를 모두 재시도한다.
                 last_error = e
+                errors.append(e)
                 if isinstance(e, (_InvalidResponse, ValidationError)):
                     feedback = (
                         f"\n\n## 이전 응답이 거부된 이유\n{e}\n"
                         "이 문제를 고쳐서 다시 응답하세요."
                     )
         raise SourceCompileError(
-            f"{label} 호출이 {attempts}회 모두 실패했습니다: {last_error}"
+            f"{label} 호출이 {attempts}회 모두 실패했습니다: {last_error}", errors
         ) from last_error
 
     def _apply(

@@ -8,6 +8,20 @@ MAX_TITLE_LENGTH = 100
 _FORBIDDEN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _WHITESPACE = re.compile(r"\s+")
 _LINK_PATTERN = re.compile(r"\[\[([^\]]+)\]\]")
+# 코드 블록(``` 또는 ~~~, 닫히지 않으면 끝까지)과 인라인 코드. 이 안의 `[[...]]`는 위키링크가 아니다.
+_CODE = re.compile(r"(?ms)^[ \t]*(```|~~~).*?(?:^[ \t]*\1[^\n]*$|\Z)|`[^`\n]+`")
+
+
+def _sub_links(replace: Callable[[re.Match[str]], str], body: str) -> str:
+    """코드 블록과 인라인 코드를 뺀 부분에서만 위키링크를 `replace`로 바꾼다."""
+    parts: list[str] = []
+    pos = 0
+    for code in _CODE.finditer(body):
+        parts.append(_LINK_PATTERN.sub(replace, body[pos:code.start()]))
+        parts.append(code.group(0))
+        pos = code.end()
+    parts.append(_LINK_PATTERN.sub(replace, body[pos:]))
+    return "".join(parts)
 _RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -107,7 +121,7 @@ def normalize_headings(title: str, body: str) -> str:
     """본문의 첫 줄 제목을 표시 제목으로 고정하고, 제목과 같은 소제목을 지운다.
 
     모델이 첫 줄 제목을 밑줄로도 공백으로도 쓰고, 문서 제목을 소제목으로 한 번 더 넣는 일이 있어
-    결과를 코드로 맞춘다. 코드 블록(```) 안의 줄은 건드리지 않는다.
+    결과를 코드로 맞춘다. 코드 블록(``` 또는 ~~~) 안의 줄은 건드리지 않는다.
 
     Args:
         title: 문서의 정식 제목.
@@ -129,11 +143,18 @@ def normalize_headings(title: str, body: str) -> str:
         rest = ["", *lines[first:]]
     key = _heading_key(title)
     kept: list[str] = []
-    in_fence = False
+    fence = ""
     skip_blank = False
     for line in rest:
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
+        marker = line.lstrip()[:3]
+        if not fence and marker in ("```", "~~~"):
+            fence = marker
+        elif fence and marker == fence:
+            fence = ""
+            kept.append(line)
+            skip_blank = False
+            continue
+        in_fence = bool(fence)
         if skip_blank and not line.strip():
             skip_blank = False
             continue
@@ -156,7 +177,8 @@ def label_names_title(title: str, label: str, target_body: str) -> bool:
 
     다음 가운데 하나면 참이다: 표시 글자와 제목이 같거나 한쪽이 다른 쪽에 들어 있다
     (공백·밑줄·대소문자 무시, 표시 글자는 두 글자 이상), 또는 대상 문서 본문에서 제목 바로 뒤
-    괄호 안에 쉼표로 나열된 별칭 가운데 하나다(예: '검색 증강 생성(RAG, …)'의 'RAG').
+    괄호 안에 쉼표로 나열된 별칭 가운데 하나다(예: '검색 증강 생성(RAG, …)'의 'RAG'. 제목이
+    `**굵게**` 표시된 경우도 인정한다).
 
     Args:
         title: 대상 문서의 정식 제목.
@@ -173,7 +195,9 @@ def label_names_title(title: str, label: str, target_body: str) -> bool:
         return False
     if shown in name or name in shown:
         return True
-    pattern = re.compile(r"[\s_]*".join(re.escape(ch) for ch in name) + r"\s*[(（]([^)）]*)[)）]", re.IGNORECASE)
+    pattern = re.compile(
+        r"[\s_]*".join(re.escape(ch) for ch in name) + r"[\s*_`]*[(（]([^)）]*)[)）]", re.IGNORECASE
+    )
     for match in pattern.finditer(unicodedata.normalize("NFC", target_body)):
         if shown in {_name_key(alias) for alias in re.split(r"[,，;、/]", match.group(1))}:
             return True
@@ -193,12 +217,16 @@ def link_pairs(body: str, existing_titles: Iterable[str]) -> set[tuple[str, str]
     """
     titles = list(existing_titles)
     pairs: set[tuple[str, str]] = set()
-    for match in _LINK_PATTERN.finditer(body):
+
+    def _collect(match: re.Match[str]) -> str:
         target, sep, label = match.group(1).partition("|")
         try:
             pairs.add((resolve_title(target, titles), label if sep else target))
         except InvalidTitleError:
-            continue
+            pass
+        return match.group(0)
+
+    _sub_links(_collect, body)
     return pairs
 
 
@@ -209,6 +237,8 @@ def rewrite_links(
     keep: Callable[[str, str], bool] | None = None,
 ) -> tuple[str, list[str]]:
     """본문의 위키링크 대상을 정식 제목으로 맞추고 대상 목록을 수집한다.
+
+    코드 블록과 인라인 코드 안의 `[[...]]`는 링크로 보지 않고 그대로 둔다.
 
     Args:
         body: 마크다운 본문.
@@ -244,4 +274,4 @@ def rewrite_links(
             return match.group(0)
         return f"[[{canonical}|{label if sep else target}]]"
 
-    return _LINK_PATTERN.sub(_replace, body), targets
+    return _sub_links(_replace, body), targets

@@ -243,3 +243,20 @@ def test_v2_database_is_migrated_and_existing_documents_count_as_user_edited(tmp
         assert db.get_document("Old")["user_edited"] == 1
         db.upsert_document("New", "New.md", "c", 1)
         assert db.get_document("New")["user_edited"] == 0
+
+
+def test_interrupted_v2_migration_can_be_resumed(tmp_path):
+    # 열은 추가됐지만 버전이 2로 남은 DB(이전 마이그레이션이 중간에 끊긴 상태)도 다시 열 수 있다.
+    import sqlite3
+
+    path = str(tmp_path / "half.db")
+    db = WikiDatabase(path)
+    db.upsert_document("A", "A.md", "# A", 1)
+    db.conn.execute("PRAGMA user_version = 2")
+    db.conn.commit()
+    db.close()
+    again = WikiDatabase(path)
+    assert again.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert again.get_document("A")["user_edited"] == 1
+    again.close()
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == 3

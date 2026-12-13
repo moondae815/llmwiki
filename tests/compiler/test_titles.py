@@ -130,3 +130,27 @@ def test_rewrite_links_unlinks_what_keep_rejects() -> None:
     )
     assert body == "언어 모델과 [[B]]와 [[C|별칭]]"
     assert targets == ["B", "C"]
+
+
+def test_rewrite_links_leaves_code_alone() -> None:
+    from src.compiler.titles import link_pairs, rewrite_links
+
+    body = "본문 [[없는문서]]\n\n```bash\nif [[ -f file ]]; then\n```\n\n~~~\nm = [[0]]\n~~~\n\n인라인 `a[[1]]` 끝"
+    out, targets = rewrite_links(body, ["B"], allowed=["B"])
+    assert out == body.replace("[[없는문서]]", "없는문서")
+    assert targets == []
+    assert link_pairs(body, ["B"]) == {("없는문서", "없는문서")}
+
+
+def test_label_names_title_accepts_alias_after_emphasised_title() -> None:
+    from src.compiler.titles import label_names_title
+
+    assert label_names_title("검색_증강_생성", "RAG", "**검색 증강 생성**(RAG)은 방식이다.")
+    assert label_names_title("검색_증강_생성", "RAG", "`검색 증강 생성` (RAG, 알에이지)")
+
+
+def test_normalize_headings_skips_tilde_fences() -> None:
+    from src.compiler.titles import normalize_headings
+
+    body = "# A\n\n~~~\n# A\n~~~"
+    assert normalize_headings("A", body) == body
