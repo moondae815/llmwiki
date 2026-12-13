@@ -79,6 +79,8 @@ pip install -r requirements.txt
 
 주의: 패키지를 받는 PC와 설치할 PC의 **OS와 Python 버전이 같아야** 합니다. 다르면 맞는 휠을 찾지 못하거나 호환되지 않는 휠이 설치됩니다.
 
+설치할 PC의 Python 버전을 모를 때 여러 버전용 휠을 한꺼번에 받는 방법과, 폐쇄망에서 예시 원본으로 단계별로 시험하는 절차는 [docs/airgap-trial/README.md](docs/airgap-trial/README.md)에 있습니다.
+
 ### 3. Ollama 준비
 
 로컬 Ollama의 OpenAI 호환 API는 요청마다 컨텍스트 크기를 지정할 수 없습니다. 기본 컨텍스트는 256K 토큰보다 훨씬 작고, **컨텍스트를 고정하지 않으면 넘치는 입력이 오류 없이 잘립니다.** 따라서 반드시 Modelfile로 컨텍스트를 고정한 모델을 만들어 사용합니다.
