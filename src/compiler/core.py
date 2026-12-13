@@ -249,7 +249,8 @@ class CompileStats:
         calls: 호출 수(계획·병합 호출 하나가 1, 재시도는 세지 않는다).
         attempts: 실제로 보낸 요청 수(재시도 포함).
         recovered: 한 번 이상 실패한 뒤 재시도로 성공한 호출 수.
-        failed: 모든 시도가 실패한 호출 수.
+        failed: 모든 시도가 실패했거나 입력 한도를 넘어 보내지 못한 호출 수. 공유 문서를 지우고 다시 만들게 된
+            병합 호출도 여기에 든다(그 원본의 처리는 성공한다).
         rejections: 실패한 시도의 이유별 횟수.
     """
 
@@ -326,6 +327,7 @@ class _DocTask:
     rebuild: bool = False
     other_contents: list[str] = field(default_factory=list)
     user_edited: bool = False
+    user_keys: bool = False
 
 
 @dataclass
@@ -427,13 +429,15 @@ class KnowledgeCompiler:
         """
         if not os.path.isdir(self.wiki_dir):
             return []
+        # 파일 이름의 대소문자는 운영체제의 규칙대로 견준다(Windows에서는 무시).
         tracked = {
-            f"{item['title']}.md".casefold() for item in self.db.list_catalog() if not item["is_placeholder"]
+            os.path.normcase(f"{item['title']}.md")
+            for item in self.db.list_catalog() if not item["is_placeholder"]
         }
-        tracked.add("index.md")
+        tracked.add(os.path.normcase("INDEX.md"))
         return sorted(
             name for name in os.listdir(self.wiki_dir)
-            if name.lower().endswith(".md") and name.casefold() not in tracked
+            if name.lower().endswith(".md") and os.path.normcase(name) not in tracked
             and os.path.isfile(os.path.join(self.wiki_dir, name))
         )
 
@@ -491,7 +495,7 @@ class KnowledgeCompiler:
                 # 단, 본문의 모든 줄이 이 원본의 기여분을 조금 고쳐 쓴 것뿐이면(코드도 남길 것이 없다고 보면) 지운다.
                 # 프론트매터에 사용자가 넣은 키가 있으면 본문이 원본의 내용뿐이어도 파일을 남긴다.
                 task.keep_file = not task.others and (
-                    has_user_keys(task.frontmatter)
+                    task.user_keys
                     or not self._only_source_text(
                         task.current_body or "", task.retract or "", near=True, title=task.title
                     )
@@ -596,7 +600,8 @@ class KnowledgeCompiler:
         others = ([p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
                   if row is not None else [])
         # 사용자가 프론트매터에 넣은 키가 있는 문서도 손댄 문서로 본다(지우고 다시 만들지 않는다).
-        touched = bool(row and row["user_edited"]) or has_user_keys(frontmatter)
+        user_keys = self._user_keys(wiki_file)
+        touched = bool(row and row["user_edited"]) or user_keys
         has_disk_body = wiki_file is not None and bool(wiki_file.body.strip())
         # DB 행이 없는 파일은 사용자가 만든 문서이므로 직접 고친 문서로 본다.
         edited = has_disk_body and (
@@ -607,17 +612,17 @@ class KnowledgeCompiler:
             # 이 원본만 기여했고 사용자가 손댄 적 없는 문서: 옛 본문을 모델에 보여 줄 이유가 없다.
             # 새 내용만으로 다시 써서 옛 내용이 남을 수 없게 한다.
             return _DocTask(title, DocOp.CREATE, path, content, None, None, frontmatter,
-                            fingerprint=fingerprint)
+                            fingerprint=fingerprint, user_keys=user_keys)
         if has_disk_body:
             return _DocTask(title, op, path, content, wiki_file.body, conflict_reason, frontmatter,
-                            retract, others, edited, fingerprint=fingerprint, other_chars=other_chars,
+                            retract, others, edited, fingerprint=fingerprint, user_keys=user_keys, other_chars=other_chars,
                             user_edited=edited or touched)
         if row is not None and not row["is_placeholder"]:
             return _DocTask(title, op, path, content, row["content"] or "", conflict_reason,
-                            frontmatter, retract, others, fingerprint=fingerprint,
+                            frontmatter, retract, others, fingerprint=fingerprint, user_keys=user_keys,
                             other_chars=other_chars, user_edited=touched)
         return _DocTask(title, DocOp.CREATE, path, content, None, None, frontmatter,
-                        fingerprint=fingerprint)
+                        fingerprint=fingerprint, user_keys=user_keys)
 
     def _decide_old_only(self, source_key: str, title: str, retract: str) -> _DocTask:
         """이 원본이 이전에만 기여한 문서의 작업(철회 또는 삭제)을 정한다(명세 5.2절 표, 5.4절).
@@ -649,14 +654,14 @@ class KnowledgeCompiler:
         db_body = row["content"] or ""
         edited = disk_body is not None and disk_body.strip() != db_body.strip()
         others = [p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
-        user_keys = has_user_keys(frontmatter)
+        user_keys = self._user_keys(wiki_file)
         if not others and not edited and not user_keys and (
             not row["user_edited"] or self._only_source_text(db_body, retract, title=title)
         ):
-            return _DocTask(title, DocOp.DELETE, path, None, None, None, fingerprint=fingerprint)
+            return _DocTask(title, DocOp.DELETE, path, None, None, None, fingerprint=fingerprint, user_keys=user_keys)
         return _DocTask(title, DocOp.RETRACT, path, None,
                         disk_body if disk_body is not None else db_body, row["conflict_reason"],
-                        frontmatter, retract, others, edited, fingerprint=fingerprint,
+                        frontmatter, retract, others, edited, fingerprint=fingerprint, user_keys=user_keys,
                         other_chars=self._other_chars(row, source_key),
                         user_edited=edited or user_keys or bool(row["user_edited"]))
 
@@ -844,6 +849,21 @@ class KnowledgeCompiler:
                 file=sys.stderr,
             )
         return wiki_file, fingerprint
+
+    @staticmethod
+    def _user_keys(wiki_file: WikiFile | None) -> bool:
+        """위키 파일의 프론트매터에 사용자가 손댄 흔적이 있는지 확인한다.
+
+        Args:
+            wiki_file: 읽은 위키 파일(없으면 None).
+
+        Returns:
+            컴파일러가 관리하지 않는 키가 있거나, 프론트매터 블록을 해석할 수 없으면 True.
+            컴파일러는 해석할 수 없는 블록을 쓰지 않으므로 그런 블록은 사용자가 고친 것이다.
+        """
+        return wiki_file is not None and (
+            wiki_file.frontmatter_error or has_user_keys(wiki_file.frontmatter)
+        )
 
     @staticmethod
     def _is_empty_body(body: str) -> bool:
@@ -1060,7 +1080,10 @@ class KnowledgeCompiler:
             SourceCompileError: 입력 한도 초과 또는 모든 시도 실패.
         """
         size = len(system) + len(user)
+        self.stats.calls += 1
         if size > self.settings.max_input_chars:
+            self.stats.failed += 1
+            self.stats.rejections["입력 한도 초과"] = self.stats.rejections.get("입력 한도 초과", 0) + 1
             raise SourceCompileError(
                 f"{label} 호출 입력이 {size}자로 한도({self.settings.max_input_chars}자)를 넘습니다."
             )
@@ -1068,7 +1091,6 @@ class KnowledgeCompiler:
         last_error: Exception | None = None
         errors: list[Exception] = []
         feedback = ""
-        self.stats.calls += 1
         for _ in range(attempts):
             self.stats.attempts += 1
             try:

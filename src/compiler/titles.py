@@ -7,11 +7,13 @@ from typing import Callable, Iterable
 MAX_TITLE_LENGTH = 100
 _FORBIDDEN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _WHITESPACE = re.compile(r"\s+")
-# 앞에 `!`가 붙은 `![[그림.png]]`는 끼워 넣기(이미지 등)이므로 위키링크로 다루지 않는다.
-_LINK_PATTERN = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
-_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-# 인라인 코드: 같은 개수의 백틱으로 열고 닫는다. 빈 줄을 넘지 않는다.
-_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)((?:[^\n]|\n(?![ \t]*\n))+?)(?<!`)\1(?!`)")
+# 줄 맨 앞이나 공백 뒤의 `!`가 붙은 `![[그림.png]]`는 끼워 넣기(이미지 등)이므로 위키링크로 다루지 않는다.
+# 글자 바로 뒤의 느낌표("중요하다![[문서]]")는 끼워 넣기가 아니다.
+_LINK_PATTERN = re.compile(r"(?<!(?<!\S)!)\[\[([^\]]+)\]\]")
+# 목록 항목 안의 블록은 네 칸 넘게 들여 쓰므로 들여쓰기 깊이는 제한하지 않는다.
+_FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+# 인라인 코드: 같은 개수의 백틱으로 열고 닫는다. 줄을 넘지 않는다(떨어진 백틱 둘 사이를 코드로 보지 않도록).
+_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)")
 
 
 def fence_open(line: str) -> tuple[str, int] | None:
@@ -21,7 +23,7 @@ def fence_open(line: str) -> tuple[str, int] | None:
         line: 본문의 한 줄.
 
     Returns:
-        울타리이면 (울타리 글자, 길이), 아니면 None. 들여쓰기는 세 칸까지이고, 백틱 울타리의
+        울타리이면 (울타리 글자, 길이), 아니면 None. 들여쓰기 깊이는 따지지 않는다. 백틱 울타리의
         같은 줄에 백틱이 더 있으면 인라인 코드이므로 울타리가 아니다.
     """
     match = _FENCE_OPEN.match(line)
@@ -42,11 +44,10 @@ def fence_close(line: str, char: str, length: int) -> bool:
         length: 여는 울타리의 길이.
 
     Returns:
-        같은 글자만으로 된, 여는 울타리 이상 길이의 줄(들여쓰기 세 칸까지)이면 True.
+        같은 글자만으로 된, 여는 울타리 이상 길이의 줄이면 True(들여쓰기는 따지지 않는다).
     """
     stripped = line.strip()
-    indent = len(line) - len(line.lstrip(" "))
-    return indent <= 3 and len(stripped) >= length and set(stripped) == {char}
+    return len(stripped) >= length and set(stripped) == {char}
 
 
 def _code_spans(body: str) -> list[tuple[int, int]]:
@@ -233,18 +234,31 @@ def _name_key(text: str) -> str:
     return re.sub(r"[\s_]+", "", unicodedata.normalize("NFC", text)).lower()
 
 
-_LABEL_PARTICLES = ("으로", "에서", "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과")
+# 표시 글자의 낱말 끝에 붙어도 같은 낱말로 보는 말(조사와 흔한 어미, 영어 복수형).
+_LABEL_ENDINGS = frozenset({
+    "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과", "만", "란", "들", "인",
+    "으로", "에서", "에는", "에도", "에서는", "으로는", "이란", "처럼", "와의", "과의", "이다", "이며", "입니다",
+    "s", "es",
+})
 
 
 def _name_words(text: str) -> list[str]:
-    """이름 비교용으로 공백·밑줄에서 나눈 소문자 낱말 목록을 만든다."""
-    return [w for w in re.split(r"[\s_]+", unicodedata.normalize("NFC", text).lower()) if w]
+    """이름 비교용으로 공백·밑줄·괄호·쉼표에서 나누고 앞뒤 문장 부호를 뗀 소문자 낱말 목록을 만든다."""
+    words = re.split(r"[\s_()（）\[\],，]+", unicodedata.normalize("NFC", text).lower())
+    return [w for w in (word.strip(".:;!?\"'“”‘’") for word in words) if w]
 
 
 def _same_word(title_word: str, label_word: str) -> bool:
-    """표시 글자의 낱말이 제목의 낱말과 같거나, 거기에 조사 하나가 붙은 것인지 확인한다."""
-    return label_word == title_word or any(
-        label_word == title_word + particle for particle in _LABEL_PARTICLES
+    """표시 글자의 낱말이 제목의 낱말과 같거나, 거기에 조사·어미 하나가 붙은 것인지 확인한다.
+
+    한 글자 낱말은 같을 때만 인정한다('사'와 '사과'를 같은 낱말로 보지 않도록).
+    """
+    if label_word == title_word:
+        return True
+    return (
+        len(title_word) >= 2
+        and label_word.startswith(title_word)
+        and label_word[len(title_word):] in _LABEL_ENDINGS
     )
 
 
@@ -289,7 +303,7 @@ def label_names_title(title: str, label: str, target_body: str) -> bool:
     name, shown = _name_key(title), _name_key(label)
     if name and shown == name:
         return True
-    if len(shown) < 2 or not name:
+    if len(shown) < 2 or len(name) < 2:
         return False
     title_words, label_words = _name_words(title), _name_words(label)
     if _words_within(label_words, title_words, label_is_inner=True) or _words_within(

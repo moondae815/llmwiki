@@ -200,3 +200,38 @@ def test_normalize_headings_respects_long_fences() -> None:
 
     body = "# X\n\n````\n```\n# X\n```\n# X\n````\n\n## X\n\n끝"
     assert normalize_headings("X", body) == "# X\n\n````\n```\n# X\n```\n# X\n````\n\n끝"
+
+
+# ---- 알려진 한계 묶음의 검토 지적 ----
+
+def test_indented_fences_inside_lists_are_code() -> None:
+    from src.compiler.titles import normalize_headings, rewrite_links
+
+    body = "1. 설치 확인\n\n    ```bash\n    set -e\n\n    if [[ -f x ]]; then echo ok; fi\n    ```\n"
+    assert rewrite_links(body, [], allowed=[]) == (body, [])
+    tilde = "- 항목\n\n        ~~~\n        m = [[1]]\n        ~~~"
+    assert rewrite_links(tilde, [], allowed=[]) == (tilde, [])
+    listed = "# X\n\n- a\n    ```bash\n# X\n    ```"
+    assert normalize_headings("X", listed) == listed
+
+
+def test_inline_code_does_not_cross_lines_and_embeds_need_a_leading_space() -> None:
+    from src.compiler.titles import rewrite_links
+
+    stray = "- the ` key\n- see [[Ghost]]\n- another ` here"
+    assert rewrite_links(stray, [], allowed=[]) == ("- the ` key\n- see Ghost\n- another ` here", [])
+    assert rewrite_links("정말 중요하다![[Ghost]]", [], allowed=[]) == ("정말 중요하다!Ghost", [])
+    assert rewrite_links("그림: ![[a.png]]", [], allowed=[]) == ("그림: ![[a.png]]", [])
+
+
+def test_label_names_title_tolerates_common_endings_and_punctuation() -> None:
+    from src.compiler.titles import label_names_title
+
+    for label in ["RAG에서는", "RAG란", "RAG처럼", "RAG와의", "RAG이다", "RAG,", "RAG(검색 증강 생성)", "RAGs"]:
+        assert label_names_title("RAG", label, ""), label
+    assert label_names_title("트랜스포머(기계학습)", "트랜스포머", "")
+    assert label_names_title("임베딩", "임베딩(embedding)", "")
+    assert not label_names_title("이", "이 문서", "")            # 한 글자 제목은 같을 때만
+    assert not label_names_title("사", "사과", "")
+    assert not label_names_title("RAG", "RAGTIME", "")
+    assert not label_names_title("청킹", "청킹방식론", "")

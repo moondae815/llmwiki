@@ -876,3 +876,62 @@ def test_stats_count_calls_that_never_succeed(ws):
     assert not compiler.compile_source("a.txt")
     assert (compiler.stats.calls, compiler.stats.attempts, compiler.stats.failed) == (1, 3, 1)
     assert compiler.stats.rejections == {"규격 불일치": 3}
+
+
+# ---- 16. 알려진 한계 묶음의 검토 지적 ----
+
+def _page_with_broken_frontmatter(ws: Any) -> bytes:
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")])).compile_source("a.txt")
+    with open(_path(ws, "X"), encoding="utf-8") as f:
+        text = f.read()
+    with open(_path(ws, "X"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(text.replace("---\n", "---\ntags: [내것, : bad\n", 1))
+    return _bytes(_path(ws, "X"))
+
+
+def test_page_with_unreadable_frontmatter_is_not_deleted_with_its_source(ws):
+    before = _page_with_broken_frontmatter(ws)
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    llm = FakeLLM([merged("# X")])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.count("wiki_merge") == 1 and _bytes(_path(ws, "X")) == before
+
+
+def test_page_with_unreadable_frontmatter_is_merged_not_rewritten(ws):
+    _page_with_broken_frontmatter(ws)
+    ws.write("a.txt", "a2")
+    llm = FakeLLM([plan(("X", SB)), merged(f"# X\n\n{SB}")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert SA in llm.calls[-1]["user"] and ws.db.get_document("X")["user_edited"] == 1
+
+
+def test_shared_page_with_user_keys_is_not_rebuilt_when_the_retraction_is_empty(ws):
+    ws.write("a.txt", "a")
+    ws.write("b.txt", "b")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")])).compile_source("a.txt")
+    assert ws.compiler(FakeLLM([plan(("X", SB)), merged(f"# X\n\n{SA}\n\n{SB}")])).compile_source("b.txt")
+    wiki_file = read_wiki_file(_path(ws, "X"))
+    write_wiki_file(_path(ws, "X"), {**wiki_file.frontmatter, "tags": ["내것"]}, wiki_file.body)
+    before = _bytes(_path(ws, "X"))
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    assert ws.compiler(FakeLLM([merged("# X")] * 3)).remove_source("a.txt") is False
+    assert _bytes(_path(ws, "X")) == before and ws.db.get_document("X") is not None
+
+
+def test_untracked_files_reports_a_file_whose_row_is_only_a_placeholder(ws):
+    ws.write("a.txt", "a")
+    compiler = ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")]))
+    assert compiler.compile_source("a.txt")
+    with ws.db.transaction():
+        ws.db.conn.execute("UPDATE documents SET is_placeholder = 1")
+    assert compiler.untracked_files() == ["X.md"]
+
+
+def test_stats_count_a_call_refused_for_the_input_limit(ws):
+    ws.write("a.txt", "가" * 500)
+    compiler = ws.compiler(FakeLLM([]), max_input_chars=100)
+    assert not compiler.compile_source("a.txt")
+    stats = compiler.stats
+    assert (stats.calls, stats.attempts, stats.failed) == (1, 0, 1)
+    assert stats.rejections == {"입력 한도 초과": 1}
