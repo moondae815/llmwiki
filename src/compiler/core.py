@@ -336,6 +336,29 @@ class _DocTask:
 
 
 @dataclass
+class _Unlinked:
+    """지워지는 문서로 가는 링크를 풀어 다시 쓸, 손댄 적 없는 문서.
+
+    Attributes:
+        doc_id: 문서 id.
+        title: 문서 제목.
+        path: 위키 파일 경로.
+        frontmatter: 그대로 다시 쓸 프론트매터.
+        body: 링크를 푼 본문.
+        targets: 남은 링크 대상들.
+        fingerprint: 읽을 때의 파일 지문.
+    """
+
+    doc_id: int
+    title: str
+    path: str
+    frontmatter: dict[str, Any]
+    body: str
+    targets: list[str]
+    fingerprint: str
+
+
+@dataclass
 class _MergedDoc:
     """병합이 끝나 반영을 기다리는 문서 하나."""
 
@@ -1183,6 +1206,10 @@ class KnowledgeCompiler:
         # 써 둔 링크 등)으로만 허용한다. 모델이 지어낸 대상은 링크를 풀어 미작성 문서가 쌓이지 않게 한다.
         # 모델이 새로 건 링크는 표시 글자가 대상 문서를 이름으로 가리킬 때만 남긴다(제목과 같거나 포함
         # 관계이거나, 대상 본문에서 제목 뒤 괄호에 적힌 별칭). 병합 전 본문에 있던 링크는 그대로 둔다.
+        # 이번에 아주 사라지는 문서(다시 만들려고 지우는 공유 문서는 제외)로 가는 링크는, 사용자가 손댄 적
+        # 없는 문서에서는 모델이 건 것뿐이므로 푼다. 손댄 문서의 링크는 두고 대상을 자리표시로 바꾼다.
+        gone = {task.title for task in deletions if not task.rebuild and not task.others}
+        unlinked = self._unlink_gone(gone, all_titles, {*own_titles, *(t.title for t in deletions)})
         new_bodies = {m.task.title: m.result.body for m in merged}
         target_bodies: dict[str, str] = {}
 
@@ -1198,7 +1225,8 @@ class KnowledgeCompiler:
             already = rewrite_links(before, all_titles)[1]
             had = link_pairs(before, all_titles)
             bodies[m.task.title] = rewrite_links(
-                m.result.body.strip(), all_titles, allowed={*all_titles, *already},
+                m.result.body.strip(), all_titles,
+                allowed={*all_titles, *already} - (set() if m.task.user_edited or m.task.user_keys else gone),
                 keep=lambda title, label, had=had: (
                     (title, label) in had or label_names_title(title, label, target_body(title))
                 ),
@@ -1231,6 +1259,9 @@ class KnowledgeCompiler:
                     self.db.set_contribution(source_id, doc_ids[m.task.title], m.task.add or "")
             for title, (_, targets) in bodies.items():
                 self._replace_links(doc_ids[title], title, targets, now)
+            for u in unlinked:
+                self.db.update_document_content(u.doc_id, u.body, now)
+                self._replace_links(u.doc_id, u.title, u.targets, now)
             self._delete_documents(deletions, now)
             for path in requeue:
                 self.db.upsert_source(path, "")
@@ -1246,6 +1277,13 @@ class KnowledgeCompiler:
                     r.conflict_detected, r.conflict_reason,
                 )
                 write_wiki_file(m.task.path, frontmatter, bodies[m.task.title][0])
+            for u in unlinked:
+                if file_fingerprint(u.path) != u.fingerprint:
+                    raise SourceCompileError(
+                        f"컴파일 중에 파일이 수정되었습니다: 문서 '{u.title}' ({u.path}). "
+                        "이 원본은 반영하지 않았으며 다음 실행에서 다시 처리합니다."
+                    )
+                write_wiki_file(u.path, u.frontmatter, u.body)
             for task in deletions:
                 if task.keep_file:
                     # 본문은 그대로 두고, 지워진 내용을 설명하는 요약·원본 목록·모순 표시만 걷어낸다.
@@ -1255,6 +1293,52 @@ class KnowledgeCompiler:
                     os.remove(task.path)
                 except FileNotFoundError:
                     pass
+
+    def _unlink_gone(self, gone: set[str], all_titles: list[str], skip: set[str]) -> list[_Unlinked]:
+        """사라지는 문서를 링크하는, 손댄 적 없는 다른 문서들에서 그 링크를 푼 결과를 만든다(쓰지는 않는다).
+
+        손댄 적 없는 문서란 `user_edited`가 0이고, 디스크 본문이 DB 본문과 같고, 프론트매터에 사용자 키가
+        없는(해석할 수 있는) 문서다. 그런 문서의 링크는 모두 모델이 건 것이다. 코드 안의 `[[...]]`와
+        끼워 넣기는 그대로 둔다.
+
+        Args:
+            gone: 이번에 아주 사라지는 문서 제목들.
+            all_titles: 현재의 전체 제목(링크 대상의 정식 표기를 찾는 데 쓴다).
+            skip: 이번 작업에서 따로 쓰거나 지우는 문서 제목들.
+
+        Returns:
+            링크를 풀어 다시 쓸 문서들.
+        """
+        result: list[_Unlinked] = []
+        seen: set[str] = set(skip)
+        allowed = set(all_titles) - gone
+        for gone_title in sorted(gone):
+            target = self.db.get_document(gone_title)
+            if target is None:
+                continue
+            for linking in self.db.get_backlinks(target["id"]):
+                title = linking["title"]
+                if title in seen:
+                    continue
+                seen.add(title)
+                row = self.db.get_document(title)
+                if row is None or row["is_placeholder"] or row["user_edited"]:
+                    continue
+                path = wiki_path(self.wiki_dir, title)
+                fingerprint = file_fingerprint(path)
+                try:
+                    wiki_file = read_wiki_file(path)
+                except WikiFileError:
+                    continue
+                if (wiki_file is None or self._user_keys(wiki_file)
+                        or wiki_file.body.strip() != (row["content"] or "").strip()):
+                    continue
+                body, targets = rewrite_links(wiki_file.body, all_titles, allowed=allowed)
+                if body != wiki_file.body:
+                    result.append(_Unlinked(
+                        int(row["id"]), title, path, wiki_file.frontmatter, body, targets, fingerprint
+                    ))
+        return result
 
     @staticmethod
     def _verify_unchanged(tasks: list[_DocTask]) -> None:

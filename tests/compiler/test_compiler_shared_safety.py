@@ -1010,3 +1010,91 @@ def test_kept_file_with_unreadable_frontmatter_is_left_exactly_as_it_is(ws):
     os.remove(os.path.join(ws.raw_dir, "a.txt"))
     assert ws.compiler(FakeLLM([merged("# X")])).remove_source("a.txt") is True
     assert _bytes(_path(ws, "X")) == before
+
+
+# ---- 20. 지워진 문서로 가는 링크: 손댄 적 없는 문서에서는 푼다 ----
+
+def _a_and_a_page_linking_to_it(ws: Any, linking_body: str = f"# B\n\n{SB}\n\n[[A]] 참고. 그리고 [[A|A 문서]]도 본다.") -> None:
+    ws.write("a.txt", "a")
+    ws.write("b.txt", "b")
+    assert ws.compiler(FakeLLM([plan(("A", SA)), merged(f"# A\n\n{SA}")])).compile_source("a.txt")
+    assert ws.compiler(FakeLLM([plan(("B", SB)), merged(linking_body)])).compile_source("b.txt")
+    assert "[[A]]" in read_wiki_file(_path(ws, "B")).body
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+
+
+def test_link_to_a_deleted_page_is_unwrapped_in_an_untouched_page(ws):
+    _a_and_a_page_linking_to_it(ws)
+    llm = FakeLLM([])
+    assert ws.compiler(llm).remove_source("a.txt") is True
+    assert llm.calls == [] and not os.path.exists(_path(ws, "A"))
+    body = read_wiki_file(_path(ws, "B")).body
+    assert body == f"# B\n\n{SB}\n\nA 참고. 그리고 A 문서도 본다."
+    row = ws.db.get_document("B")
+    assert row["content"] == body and row["user_edited"] == 0
+    assert ws.db.get_document("A") is None                       # 자리표시도 남지 않는다
+    assert ws.db.conn.execute("SELECT COUNT(*) FROM links").fetchone()[0] == 0
+    assert read_wiki_file(_path(ws, "B")).frontmatter["sources"] == ["b.txt"]
+
+
+def test_link_inside_code_and_links_to_other_pages_are_left_alone(ws):
+    ws.write("c.txt", "c")
+    assert ws.compiler(FakeLLM([plan(("C", SC)), merged(f"# C\n\n{SC}")])).compile_source("c.txt")
+    _a_and_a_page_linking_to_it(ws, f"# B\n\n{SB}\n\n[[A]] 와 [[C]] 참고.\n\n```\n[[A]]\n```\n\n`[[A]]`")
+    assert ws.compiler(FakeLLM([])).remove_source("a.txt") is True
+    assert read_wiki_file(_path(ws, "B")).body == f"# B\n\n{SB}\n\nA 와 [[C]] 참고.\n\n```\n[[A]]\n```\n\n`[[A]]`"
+    assert ws.db.conn.execute("SELECT COUNT(*) FROM links").fetchone()[0] == 1
+
+
+def test_link_to_a_deleted_page_stays_in_a_page_the_user_edited(ws):
+    _a_and_a_page_linking_to_it(ws)
+    wiki_file = read_wiki_file(_path(ws, "B"))
+    write_wiki_file(_path(ws, "B"), wiki_file.frontmatter, wiki_file.body + "\n\n내 메모")
+    before = _bytes(_path(ws, "B"))
+    assert ws.compiler(FakeLLM([])).remove_source("a.txt") is True
+    assert _bytes(_path(ws, "B")) == before
+    assert ws.db.get_document("A")["is_placeholder"] == 1
+
+
+@pytest.mark.parametrize("how", ["flag", "key", "broken"])
+def test_link_to_a_deleted_page_stays_in_a_page_marked_as_touched(ws, how):
+    _a_and_a_page_linking_to_it(ws)
+    if how == "flag":
+        with ws.db.transaction():
+            ws.db.conn.execute("UPDATE documents SET user_edited = 1 WHERE title = 'B'")
+    else:
+        wiki_file = read_wiki_file(_path(ws, "B"))
+        write_wiki_file(_path(ws, "B"), {**wiki_file.frontmatter, "tags": ["내것"]}, wiki_file.body)
+        if how == "broken":
+            with open(_path(ws, "B"), encoding="utf-8") as f:
+                text = f.read()
+            with open(_path(ws, "B"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(text.replace("---\n", "---\nx: [1, : bad\n", 1))
+    before = _bytes(_path(ws, "B"))
+    assert ws.compiler(FakeLLM([])).remove_source("a.txt") is True
+    assert _bytes(_path(ws, "B")) == before and ws.db.get_document("A")["is_placeholder"] == 1
+
+
+def test_link_to_a_page_deleted_in_the_same_run_is_unwrapped_in_the_rewritten_page(ws):
+    ws.write("a.txt", "a")
+    llm = FakeLLM([plan(("A", SA), ("D", SB)), merged(f"# A\n\n{SA}"), merged(f"# D\n\n{SB} [[A]] 참고.")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert "[[A]]" in read_wiki_file(_path(ws, "D")).body
+    ws.write("a.txt", "a2")
+    llm = FakeLLM([plan(("D", SC)), merged(f"# D\n\n{SC} [[A]] 참고.")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert read_wiki_file(_path(ws, "D")).body == f"# D\n\n{SC} A 참고."
+    assert ws.db.get_document("A") is None and not os.path.exists(_path(ws, "A"))
+
+
+def test_link_stays_when_the_page_is_deleted_only_to_be_rebuilt(ws):
+    ws.write("a.txt", "a")
+    ws.write("b.txt", "b")
+    ws.write("c.txt", "c")
+    assert ws.compiler(FakeLLM([plan(("X", SA)), merged(f"# X\n\n{SA}")])).compile_source("a.txt")
+    assert ws.compiler(FakeLLM([plan(("X", SB)), merged(f"# X\n\n{SA}\n\n{SB}")])).compile_source("b.txt")
+    assert ws.compiler(FakeLLM([plan(("C", SC)), merged(f"# C\n\n{SC} [[X]] 참고.")])).compile_source("c.txt")
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    before = _bytes(_path(ws, "C"))
+    assert ws.compiler(FakeLLM([merged("# X")] * 3)).remove_source("a.txt") is True
+    assert _bytes(_path(ws, "C")) == before                     # b.txt가 X를 다시 만들 것이므로 링크를 둔다

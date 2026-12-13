@@ -265,6 +265,22 @@ class WikiDatabase:
             ).fetchall()
             return int(rows[0]["id"])
 
+    def update_document_content(self, doc_id: int, content: str, mtime: int) -> None:
+        """문서의 본문과 수정 시각만 바꾼다(요약·충돌·사용자 수정 표시는 그대로).
+
+        Args:
+            doc_id: 문서 id.
+            content: 새 본문.
+            mtime: 수정 시각(초).
+
+        Returns:
+            None.
+        """
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE documents SET content = ?, mtime = ? WHERE id = ?", (content, mtime, doc_id)
+            )
+
     def get_document(self, title: str) -> Optional[dict[str, Any]]:
         """제목으로 문서의 전 컬럼을 조회한다. 없으면 None."""
         row = self.conn.execute(

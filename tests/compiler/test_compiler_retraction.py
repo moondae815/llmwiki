@@ -156,6 +156,7 @@ def test_user_edited_but_nothing_left_is_kept_untracked(ws, response, capsys):  
 def test_user_edited_linked_document_with_nothing_left_becomes_placeholder_file_kept(ws, capsys):
     _sole_rag(ws)
     _compile(ws, "b.txt", "b 원본", [plan(("Other", "o")), merged("# Other\n\n[[RAG]] 참고")])
+    _edit_body(_path(ws, "Other"), "\n\n내 메모")   # 손댄 문서의 링크는 풀지 않으므로 대상이 자리표시로 남는다
     rag_path = _path(ws, "RAG")
     _edit_body(rag_path, "\n\n오타 수정")
     with open(rag_path, "rb") as f:
@@ -174,6 +175,7 @@ def test_user_edited_linked_document_with_nothing_left_becomes_placeholder_file_
 def test_linked_document_becomes_placeholder(ws):                # 시나리오 5
     _sole_rag(ws)
     _compile(ws, "b.txt", "b 원본", [plan(("Other", "o")), merged("# Other\n\n[[RAG]] 참고")])
+    _edit_body(_path(ws, "Other"), "\n\n내 메모")   # 손댄 문서의 링크는 풀지 않으므로 대상이 자리표시로 남는다
     rag_path = _path(ws, "RAG")
     c = ws.compiler(FakeLLM([]))
     assert c.remove_source("a.txt") is True
