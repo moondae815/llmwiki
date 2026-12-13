@@ -65,14 +65,23 @@ def run(
         return 2
 
     failed: list[str] = []
-    for key in scan.deleted:
-        print(f"삭제 처리: {key}")
-        if not compiler.remove_source(key):
+    jobs = [("삭제 처리", key, compiler.remove_source) for key in scan.deleted]
+    jobs += [("컴파일", key, compiler.compile_source) for key in scan.changed]
+    for position, (label, key, process) in enumerate(jobs):
+        print(f"{label}: {key}")
+        if not process(key):
             failed.append(key)
-    for key in scan.changed:
-        print(f"컴파일: {key}")
-        if not compiler.compile_source(key):
-            failed.append(key)
+        if compiler.aborted is not None:
+            # 인증·결제·주소 문제는 다음 원본에서도 똑같이 실패하므로 남은 원본은 시도하지 않는다.
+            skipped = [k for _, k, _ in jobs[position + 1:]]
+            failed.extend(skipped)
+            print(
+                f"중단: LLM 서버가 요청을 거부했습니다({compiler.aborted}). "
+                f"남은 원본 {len(skipped)}개는 처리하지 않았습니다. "
+                "서버 주소, API 키, 모델 이름, 계정의 결제 상태를 확인한 뒤 다시 실행하세요.",
+                file=sys.stderr,
+            )
+            break
 
     compiler.update_index_file()
     print(f"완료: 삭제 {len(scan.deleted)}개, 변경·신규 {len(scan.changed)}개 처리, 실패 {len(failed)}개")

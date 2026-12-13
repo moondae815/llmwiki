@@ -950,3 +950,35 @@ def test_model_invented_embed_is_unwrapped_but_the_users_embed_stays(ws):
     body = read_wiki_file(_path(ws, "X")).body
     assert "![[그림.png]]" in body and "[[Ghost]]" not in body and "!Ghost" in body
     assert ws.db.get_document("Ghost") is None and ws.db.get_document("그림.png") is None
+
+
+# ---- 18. 다시 시도해도 소용없는 오류 (인증·결제·주소) ----
+
+class _StatusError(Exception):
+    """OpenAI SDK의 APIStatusError처럼 status_code를 가진 오류."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"Error code: {status_code}")
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize("status", [401, 402, 403, 404])
+def test_setup_or_account_error_is_not_retried_and_aborts(ws, status):
+    ws.write("a.txt", "a")
+    llm = FakeLLM([_StatusError(status)])
+    compiler = ws.compiler(llm)
+    assert compiler.aborted is None
+    assert not compiler.compile_source("a.txt")
+    assert len(llm.calls) == 1 and compiler.aborted is not None and str(status) in compiler.aborted
+    stats = compiler.stats
+    assert (stats.calls, stats.attempts, stats.failed) == (1, 1, 1)
+    assert stats.rejections == {f"설정·계정 오류(HTTP {status})": 1}
+    assert not compiler.compile_source("a.txt") and len(llm.calls) == 1   # 중단 뒤에는 호출이 나가지 않는다
+    assert (stats.calls, stats.attempts, stats.failed) == (1, 1, 1)
+
+
+def test_server_side_error_is_still_retried(ws):
+    ws.write("a.txt", "a")
+    llm = FakeLLM([_StatusError(500), _StatusError(429), plan(("X", SA)), merged(f"# X\n\n{SA}")])
+    compiler = ws.compiler(llm)
+    assert compiler.compile_source("a.txt") and compiler.aborted is None

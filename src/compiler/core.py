@@ -44,6 +44,8 @@ SUMMARY_MAX_CHARS = 200
 APPEND_MIN_LENGTH_RATIO = 0.5
 # 다른 기여 원본이 있는 문서의 개정·철회 결과가 지켜야 할 최소 길이(다른 원본 기여분 길이 합 대비).
 SHARED_MIN_LENGTH_RATIO = 0.3
+# 다시 시도해도 결과가 같은 HTTP 상태(인증 실패, 결제 필요, 권한 없음, 주소·모델 이름 틀림).
+FATAL_STATUS_CODES = frozenset({401, 402, 403, 404})
 MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
 NEAR_COPY_MIN_CHARS = 8  # 이보다 짧은 문장은 완전히 같아야 한다.
@@ -365,6 +367,8 @@ class KnowledgeCompiler:
         self.llm = llm_client
         self.settings = settings
         self.stats = CompileStats()
+        # LLM 서버가 설정·계정 문제로 요청을 거부했으면 그 이유. 이후의 호출은 보내지 않는다.
+        self.aborted: str | None = None
 
     # ---- 공개 API ----
 
@@ -1077,9 +1081,14 @@ class KnowledgeCompiler:
         응답이 검증에서 거부되면(규격 불일치 포함) 다음 시도의 user 프롬프트 끝에 거부 이유를 덧붙인다.
         같은 요청을 그대로 다시 보내면 같은 답이 나오기 쉽기 때문이다. 통신 오류는 덧붙이지 않는다.
 
+        서버가 설정·계정 문제(`FATAL_STATUS_CODES`)로 거부하면 다시 시도하지 않고 `aborted`에 이유를
+        남긴다. 그 뒤의 호출은 서버로 보내지 않고 바로 실패한다.
+
         Raises:
-            SourceCompileError: 입력 한도 초과 또는 모든 시도 실패.
+            SourceCompileError: 입력 한도 초과, 모든 시도 실패, 또는 설정·계정 문제로 중단됨.
         """
+        if self.aborted is not None:
+            raise SourceCompileError(f"앞선 호출이 거부되어 중단했습니다: {self.aborted}")
         size = len(system) + len(user)
         self.stats.calls += 1
         if size > self.settings.max_input_chars:
@@ -1103,6 +1112,15 @@ class KnowledgeCompiler:
                     self.stats.recovered += 1
                 return checked
             except Exception as e:  # LLM 통신 오류와 응답 검증 실패를 모두 재시도한다.
+                status = getattr(e, "status_code", None)
+                if status in FATAL_STATUS_CODES:
+                    kind = f"설정·계정 오류(HTTP {status})"
+                    self.stats.rejections[kind] = self.stats.rejections.get(kind, 0) + 1
+                    self.stats.failed += 1
+                    self.aborted = f"HTTP {status}: {e}"
+                    raise SourceCompileError(
+                        f"{label} 호출을 LLM 서버가 거부했습니다(다시 시도하지 않음): {e}", [e]
+                    ) from e
                 last_error = e
                 errors.append(e)
                 kind = self._rejection_kind(e)

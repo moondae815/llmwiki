@@ -118,6 +118,26 @@ def _sub_links(
         pos = match.end()
     parts.append(body[pos:])
     return "".join(parts)
+def replace_wikilinks(body: str, render: Callable[[str, str], str]) -> str:
+    """컴파일러가 링크로 다루는 `[[대상]]`·`[[대상|표시]]`만 `render`의 결과로 바꾼다.
+
+    코드 블록과 인라인 코드 안의 것, 끼워 넣기(`![[...]]`)는 그대로 둔다. 뷰어가 컴파일러와 같은
+    기준으로 링크를 그리는 데 쓴다.
+
+    Args:
+        body: 마크다운 본문.
+        render: (대상, 표시 글자)를 받아 바꿔 넣을 글자를 돌려주는 함수. 표시 글자가 없으면 대상과 같다.
+
+    Returns:
+        링크가 바뀐 본문.
+    """
+    def _replace(match: re.Match[str]) -> str:
+        target, sep, label = match.group(1).partition("|")
+        return render(target.strip(), label.strip() if sep else target.strip())
+
+    return _sub_links(_replace, body)
+
+
 _RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}

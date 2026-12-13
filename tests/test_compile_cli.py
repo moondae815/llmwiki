@@ -155,3 +155,36 @@ def test_run_without_changes_still_reports_untracked_files(ws, capsys):
         f.write("# 남은 문서\n\n글")
     assert run(ws.raw_dir, ws.wiki_dir, ws.db, FakeLLM([]), CompilerSettings()) == 0
     assert "남은_문서.md" in capsys.readouterr().err
+
+
+class _StatusError(Exception):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"Error code: {status_code}")
+        self.status_code = status_code
+
+
+def test_run_stops_at_an_account_error_and_skips_the_rest(ws, capsys):
+    for name in ("a.txt", "b.txt", "c.txt"):
+        ws.write(name, name)
+    llm = FakeLLM([_StatusError(402)])
+    assert run(ws.raw_dir, ws.wiki_dir, ws.db, llm, CompilerSettings()) == 1
+    captured = capsys.readouterr()
+    assert len(llm.calls) == 1
+    assert "중단" in captured.err and "남은 원본 2개" in captured.err
+    assert all(name in captured.err for name in ("a.txt", "b.txt", "c.txt"))
+    assert "컴파일: b.txt" not in captured.out
+    assert os.path.exists(os.path.join(ws.wiki_dir, "INDEX.md"))
+
+
+def test_run_stops_at_an_account_error_while_handling_a_deleted_source(ws, capsys):
+    ws.write("a.txt", "A")
+    ws.write("b.txt", "B")
+    llm0 = FakeLLM([plan(("X", "가나다라 마바사아.")), merged("# X\n\n가나다라 마바사아."),
+                    plan(("X", "자차카타 파하.")), merged("# X\n\n가나다라 마바사아.\n\n자차카타 파하.")])
+    assert run(ws.raw_dir, ws.wiki_dir, ws.db, llm0, CompilerSettings()) == 0
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    ws.write("c.txt", "C")
+    llm = FakeLLM([_StatusError(401)])
+    assert run(ws.raw_dir, ws.wiki_dir, ws.db, llm, CompilerSettings()) == 1
+    captured = capsys.readouterr()
+    assert len(llm.calls) == 1 and "컴파일: c.txt" not in captured.out and "c.txt" in captured.err

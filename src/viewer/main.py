@@ -1,15 +1,14 @@
+import html
 import os
 import re
 import sqlite3
-import xml.etree.ElementTree as ET
 from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request, Depends
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 import markdown
-from markdown.inlinepatterns import InlineProcessor
-from markdown.extensions import Extension
 
+from src.compiler.titles import replace_wikilinks
 from src.compiler.wiki_files import WikiFile, WikiFileError, read_wiki_file
 
 app = FastAPI(title="LLMWiki Viewer API")
@@ -43,27 +42,39 @@ def get_db(request: Request):
         finally:
             new_db.close()
 
-class WikiLinkPattern(InlineProcessor):
-    def handleMatch(self, m, data):
-        content = m.group(1).strip()
-        if '|' in content:
-            target, label = content.split('|', 1)
-            target = target.strip()
-            label = label.strip()
-        else:
-            target = content
-            label = content
-            
-        escaped_target = target.replace("'", "\\'")
-        el = ET.Element('a')
-        el.set('href', f"javascript:loadDocument('{escaped_target}')")
-        el.text = label
-        return el, m.start(0), m.end(0)
+# 위키링크 자리에 잠시 넣어 두는 표시(사용자 영역 글자). 마크다운 변환이 끝난 뒤 링크 HTML로 바꾼다.
+_TOKEN_OPEN, _TOKEN_CLOSE = "\ue000", "\ue001"
+_TOKEN = re.compile(f"{_TOKEN_OPEN}(\\d+){_TOKEN_CLOSE}")
 
-class WikiLinkExtension(Extension):
-    def extendMarkdown(self, md):
-        WIKILINK_RE = r'\[\[([^\]]+)\]\]'
-        md.inlinePatterns.register(WikiLinkPattern(WIKILINK_RE, md), 'wikilink', 175)
+
+def _link_html(target: str, label: str) -> str:
+    """위키링크 하나를 문서를 여는 `<a>` 태그로 만든다(대상과 표시 글자는 이스케이프한다)."""
+    script_target = target.replace("\\", "\\\\").replace("'", "\\'")
+    href = "javascript:loadDocument('" + html.escape(script_target, quote=True) + "')"
+    return f'<a href="{href}">{html.escape(label, quote=False)}</a>'
+
+
+def render_body(body: str) -> str:
+    """위키 문서 본문을 HTML로 바꾼다.
+
+    링크는 컴파일러와 같은 기준으로 인식한다: 코드 블록·인라인 코드 안의 `[[...]]`와 끼워 넣기
+    (`![[...]]`)는 링크로 그리지 않는다. 울타리 코드 블록은 `<pre><code>`로 그린다.
+
+    Args:
+        body: 마크다운 본문.
+
+    Returns:
+        본문 HTML.
+    """
+    links: list[str] = []
+
+    def _hold(target: str, label: str) -> str:
+        links.append(_link_html(target, label))
+        return f"{_TOKEN_OPEN}{len(links) - 1}{_TOKEN_CLOSE}"
+
+    text = replace_wikilinks(body.replace(_TOKEN_OPEN, "").replace(_TOKEN_CLOSE, ""), _hold)
+    rendered = markdown.markdown(text, extensions=["fenced_code"])
+    return _TOKEN.sub(lambda m: links[int(m.group(1))], rendered)
 
 def parse_conflict(val) -> int:
     if val is None:
@@ -104,8 +115,8 @@ def render_markdown_fallback(filepath: str, db_content: str) -> tuple[dict[str, 
         except (WikiFileError, OSError):
             wiki_file = None
     if wiki_file is None:
-        return {}, markdown.markdown(db_content or "", extensions=[WikiLinkExtension()])
-    return wiki_file.frontmatter, markdown.markdown(wiki_file.body, extensions=[WikiLinkExtension()])
+        return {}, render_body(db_content or "")
+    return wiki_file.frontmatter, render_body(wiki_file.body)
 
 @app.get("/api/documents")
 async def get_documents(request: Request, db=Depends(get_db)) -> list[dict]:

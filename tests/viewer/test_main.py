@@ -111,3 +111,29 @@ def test_lists_include_is_placeholder(setup_api_env):
     assert {d["title"]: d["is_placeholder"] for d in client.get("/api/documents").json()}["Ghost"] == 1
     assert {n["title"]: n["is_placeholder"] for n in client.get("/api/graph").json()["nodes"]}["Ghost"] == 1
     assert {d["title"]: d["is_placeholder"] for d in client.get("/api/search", params={"q": "Ghost"}).json()}["Ghost"] == 1
+
+
+# ---- 링크 인식을 컴파일러와 맞춤 ----
+
+def test_render_body_links_only_what_the_compiler_treats_as_links() -> None:
+    from src.viewer.main import render_body
+
+    html = render_body("본문 [[A|글자]] 와 [[B]]")
+    assert "<a href=\"javascript:loadDocument('A')\">글자</a>" in html and "loadDocument('B')\">B</a>" in html
+    fenced = render_body("```bash\nif [[ -f x ]]; then\n\nfi [[Y]]\n```\n\n뒤 [[Z]]")
+    assert "loadDocument('-f x')" not in fenced and "loadDocument('Y')" not in fenced
+    assert "<pre><code" in fenced and "[[ -f x ]]" in fenced and "loadDocument('Z')" in fenced
+    assert "loadDocument" not in render_body("~~~\n[[T]]\n~~~")
+    assert "loadDocument" not in render_body("값은 `[[X]]` 이다")
+    embed = render_body("그림 ![[a.png]] 끝")
+    assert "loadDocument" not in embed and "![[a.png]]" in embed
+    listed = render_body("- 항목\n\n    ```\n    [[Q]]\n    ```\n\n끝 [[R]]")
+    assert "loadDocument('Q')" not in listed and "loadDocument('R')" in listed
+
+
+def test_render_body_escapes_link_text_and_targets() -> None:
+    from src.viewer.main import render_body
+
+    html = render_body("[[it's|<b>x</b>]] \ue0000\ue001")
+    assert "<b>x</b>" not in html and "&lt;b&gt;x&lt;/b&gt;" in html
+    assert "loadDocument('it's')" not in html and html.count("<a ") == 1
