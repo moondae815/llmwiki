@@ -6,7 +6,6 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
-from difflib import SequenceMatcher
 from enum import Enum
 from typing import Any, Callable, Protocol, TypeVar
 
@@ -22,6 +21,7 @@ from src.compiler.prompts import (
     build_plan_prompt,
 )
 from src.compiler.titles import (
+    display_title,
     label_names_title,
     link_pairs,
     normalize_headings,
@@ -43,8 +43,10 @@ APPEND_MIN_LENGTH_RATIO = 0.5
 SHARED_MIN_LENGTH_RATIO = 0.3
 MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
-NEAR_COPY_RATIO = 0.85  # 본문의 줄이 기여분의 줄을 '조금 고쳐 쓴 것'이라고 볼 글자 일치 비율(모델이 빈 철회를 답했을 때만 쓴다).
-NEAR_COPY_MIN_CHARS = 8  # 이보다 짧은 줄은 비율이 우연히 높게 나오므로 완전히 같아야 한다.
+NEAR_COPY_MAX_CHARS = 3  # 기여분의 문장에서 이 글자 수 이하의 한글이 한 군데 빠지거나 붙은 문장까지 '조금 고쳐 쓴 것'으로 본다.
+NEAR_COPY_MIN_CHARS = 8  # 이보다 짧은 문장은 완전히 같아야 한다.
+_NEAR_COPY_DIFF = re.compile(r"[가-힣]+")  # 빠지거나 붙어도 되는 글자(숫자·영문·기호가 달라지면 다른 글로 본다).
+_NEGATION_CHARS = frozenset("안못않")  # 뜻을 뒤집는 글자가 빠지거나 붙으면 다른 글로 본다.
 MIN_KEY_CHARS = 5  # 공백과 표·강조 기호를 뗀 뒤 이보다 짧은 문장도 비교하지 않는다.
 ADD_MAX_MISSING_RATIO = 0.2  # 새로 반영할 내용의 문장 가운데 병합 결과에서 빠져도 되는 최대 비율.
 ADD_MIN_SENTENCES_FOR_SLACK = 3  # 문장이 이 수 이상이면 비율과 상관없이 한 문장까지는 빠져도 된다.
@@ -412,7 +414,7 @@ class KnowledgeCompiler:
                 # 모델의 판단으로 사용자 글을 지우지 않도록 파일은 남기고 DB 기록만 지운다.
                 # 단, 본문의 모든 줄이 이 원본의 기여분을 조금 고쳐 쓴 것뿐이면(코드도 남길 것이 없다고 보면) 지운다.
                 task.keep_file = not task.others and not self._only_source_text(
-                    task.current_body or "", task.retract or "", NEAR_COPY_RATIO
+                    task.current_body or "", task.retract or "", near=True, title=task.title
                 )
                 deletions.append(task)
             else:
@@ -567,7 +569,7 @@ class KnowledgeCompiler:
         edited = disk_body is not None and disk_body.strip() != db_body.strip()
         others = [p for p in self.db.list_contributor_paths(row["id"]) if p != source_key]
         if not others and not edited and (
-            not row["user_edited"] or self._only_source_text(db_body, retract)
+            not row["user_edited"] or self._only_source_text(db_body, retract, title=title)
         ):
             return _DocTask(title, DocOp.DELETE, path, None, None, None, fingerprint=fingerprint)
         return _DocTask(title, DocOp.RETRACT, path, None,
@@ -577,7 +579,7 @@ class KnowledgeCompiler:
                         user_edited=edited or bool(row["user_edited"]))
 
     @staticmethod
-    def _only_source_text(body: str, retract: str, min_ratio: float = 1.0) -> bool:
+    def _only_source_text(body: str, retract: str, near: bool = False, title: str | None = None) -> bool:
         """문서 본문이 한 원본의 기여분만으로 이루어져 있는지 코드로 확인한다.
 
         첫 줄의 문서 제목을 뺀 본문의 모든 줄이 기여분의 줄 또는 문장과 **같아야** 참이다(링크 문법,
@@ -585,14 +587,17 @@ class KnowledgeCompiler:
         같다고 보지 않으므로, 사용자가 쓴 짧은 메모·소제목·태그·코드도 남는 글로 센다. 모델이 문장을
         조금이라도 고쳐 쓴 문서는 거짓이 되어 철회 병합으로 넘어간다(안전한 쪽).
 
-        `min_ratio`를 1보다 작게 주면 '같다' 대신 '거의 같다'로 본다: `NEAR_COPY_MIN_CHARS`자 이상인 줄·문장은
-        기여분의 어떤 줄·문장과 글자 일치 비율이 `min_ratio` 이상이면 통과한다. 모델이 조사 하나를 빼는 식으로
-        고쳐 쓴 문장을 받아들이기 위한 것으로, 모델이 '남는 내용이 없다'고 답한 뒤에만 쓴다(명세 5.4절).
+        `near`가 참이면 '같다' 대신 '거의 같다'로 본다: `NEAR_COPY_MIN_CHARS`자 이상인 문장은 기여분의 어떤
+        문장에서 한글 `NEAR_COPY_MAX_CHARS`자 이하가 한 군데 빠지거나 붙은 것이면 통과한다(`_near_copy`).
+        모델이 조사 하나를 빼는 식으로 고쳐 쓴 문장을 받아들이기 위한 것으로, 모델이 '남는 내용이 없다'고
+        답한 뒤에만 쓴다(명세 5.4절). 글자가 바뀌었거나(숫자·낱말 교체), 숫자·영문·기호가 달라졌거나,
+        원본 문장 앞뒤에 말을 붙인 줄은 다른 글로 본다.
 
         Args:
             body: 문서 본문.
             retract: 그 원본의 기여분.
-            min_ratio: 같다고 볼 최소 글자 일치 비율(1.0이면 완전히 같아야 함).
+            near: 조사 하나 정도가 다른 문장도 기여분의 문장으로 볼지.
+            title: 문서 제목. 주면 첫 줄이 이 제목일 때만 제목 줄로 보고 건너뛴다.
 
         Returns:
             기여분을 걷어내면 제목 외에 남는 글이 없으면 True.
@@ -604,14 +609,20 @@ class KnowledgeCompiler:
             known_symbols.add(symbols)
             known_text.update([whole, *sentences])
 
+        by_length: dict[int, list[str]] = {}
+        if near:
+            for other in known_text:
+                by_length.setdefault(len(other), []).append(other)
+
         def known(key: str) -> bool:
             if key in known_text:
                 return True
-            if min_ratio >= 1.0 or len(key) < NEAR_COPY_MIN_CHARS:
+            if not near or len(key) < NEAR_COPY_MIN_CHARS:
                 return False
             return any(
-                SequenceMatcher(None, key, other, autojunk=False).ratio() >= min_ratio
-                for other in known_text if other
+                KnowledgeCompiler._near_copy(key, other)
+                for delta in range(-NEAR_COPY_MAX_CHARS, NEAR_COPY_MAX_CHARS + 1) if delta
+                for other in by_length.get(len(key) + delta, ())
             )
 
         title_seen = False
@@ -620,7 +631,9 @@ class KnowledgeCompiler:
                 continue
             if not title_seen:
                 title_seen = True
-                if line.startswith("# "):
+                if line.startswith("# ") and (
+                    title is None or _key(line[2:]) == _key(display_title(title))
+                ):
                     continue
             symbols, whole, sentences = KnowledgeCompiler._line_keys(line)
             if symbols:
@@ -629,6 +642,30 @@ class KnowledgeCompiler:
             elif not known(whole) and not all(known(s) for s in sentences):
                 return False
         return True
+
+    @staticmethod
+    def _near_copy(key: str, other: str) -> bool:
+        """한 문장이 다른 문장에서 한글 몇 글자가 한 군데 빠지거나 붙은 것인지 확인한다.
+
+        Args:
+            key: 본문 문장의 열쇠.
+            other: 기여분 문장의 열쇠(길이가 `key`와 달라야 한다).
+
+        Returns:
+            공통 앞부분과 공통 뒷부분을 떼면 한쪽은 비고 다른 쪽은 `NEAR_COPY_MAX_CHARS`자 이하의 한글만
+            남으며, 그 글자에 뜻을 뒤집는 글자(안·못·않)가 없으면 True.
+        """
+        short, long_ = sorted((key, other), key=len)
+        prefix = len(os.path.commonprefix([short, long_]))
+        rest_short, rest_long = short[prefix:], long_[prefix:]
+        if rest_short and not rest_long.endswith(rest_short):
+            return False
+        extra = rest_long[: len(rest_long) - len(rest_short)]
+        return (
+            0 < len(extra) <= NEAR_COPY_MAX_CHARS
+            and _NEAR_COPY_DIFF.fullmatch(extra) is not None
+            and not _NEGATION_CHARS & set(extra)
+        )
 
     @staticmethod
     def _line_keys(line: str) -> tuple[str, str, list[str]]:

@@ -633,10 +633,84 @@ def test_empty_retract_keeps_the_file_when_the_page_has_other_text(ws, capsys):
     ("\n\n## 내 생각", False),
     ("\n\n위키 폴더는 사람이 쓰고 고치는 메모를 담는다.", False),   # 닮았지만 뜻이 다른 사용자 문장
 ])
-def test_only_source_text_with_a_ratio_accepts_near_copies_only(extra, expected):
-    from src.compiler.core import NEAR_COPY_RATIO, KnowledgeCompiler
+def test_only_source_text_in_near_mode_accepts_near_copies_only(extra, expected):
+    from src.compiler.core import KnowledgeCompiler
 
     body = f"# X\n\n{P2}\n\n{P3}\n\n{P4_REWORDED}{extra}"
     contrib = f"{P2}\n\n{P3}\n\n{P4}"
     assert KnowledgeCompiler._only_source_text(body, contrib) is False
-    assert KnowledgeCompiler._only_source_text(body, contrib, NEAR_COPY_RATIO) is expected
+    assert KnowledgeCompiler._only_source_text(body, contrib, near=True) is expected
+
+
+# ---- 13. '거의 같다'는 조사 하나가 빠지거나 붙은 문장까지만 (네 번째 검토) ----
+
+LONG = "백업은 매주 일요일에 전체 백업을 수행하고 평일에는 증분 백업을 수행한다."
+NEAR_CONTRIB = (
+    f"{LONG}\n\n청크 크기는 512 토큰일 때 가장 좋은 결과가 나왔다.\n\n"
+    "서버는 장애가 나면 자동으로 재시작한다.\n\n- [ ] 인증서 갱신 절차를 문서로 남긴다.\n\n"
+    "문서끼리는 위키링크로 서로 잇는다."
+)
+
+
+@pytest.mark.parametrize("line", [
+    f"{LONG} 실제론 안 함.",                                   # 원본 문장 뒤에 붙인 말
+    f"{LONG} ← 틀림!",
+    f"{LONG[:-1]} (틀림)",
+    f"TODO: {LONG}",
+    f"> {LONG}",
+    f"~~{LONG}~~",
+    "서버는 장애가 나면 자동으로 재시작하지 않는다.",           # 부정으로 고침
+    "서버는 장애가 나면 자동으로 안 재시작한다.",
+    "청크 크기는 256 토큰일 때 가장 좋은 결과가 나왔다.",       # 숫자를 고침
+    "청크 크기는 5120 토큰일 때 가장 좋은 결과가 나왔다.",
+    "청크 크기는 512 토큰일 때 가장 나쁜 결과가 나왔다.",       # 낱말을 바꿈
+    LONG.replace("일요일", "토요일"),
+    "- [x] 인증서 갱신 절차를 문서로 남긴다.",                  # 할 일에 표시
+])
+def test_near_mode_rejects_user_changes_to_a_source_sentence(line):
+    from src.compiler.core import KnowledgeCompiler
+
+    assert not KnowledgeCompiler._only_source_text(f"# X\n\n{line}", NEAR_CONTRIB, near=True)
+
+
+@pytest.mark.parametrize("line", [
+    "문서끼리 위키링크로 서로 잇는다.",        # 조사 하나가 빠짐
+    "문서끼리는 위키링크로 서로를 잇는다.",    # 조사 하나가 붙음
+])
+def test_near_mode_accepts_a_dropped_or_added_particle(line):
+    from src.compiler.core import KnowledgeCompiler
+
+    assert KnowledgeCompiler._only_source_text(f"# X\n\n{LONG}\n\n{line}", NEAR_CONTRIB, near=True)
+    assert not KnowledgeCompiler._only_source_text(f"# X\n\n{LONG}\n\n{line}", NEAR_CONTRIB)
+
+
+def test_only_the_pages_own_title_line_is_skipped():
+    from src.compiler.core import KnowledgeCompiler
+
+    assert KnowledgeCompiler._only_source_text(f"# 내 문서\n\n{LONG}", NEAR_CONTRIB, title="내_문서")
+    assert not KnowledgeCompiler._only_source_text(f"# 내 메모: 삭제 금지\n\n{LONG}", NEAR_CONTRIB, title="내_문서")
+
+
+def test_near_mode_stays_fast_on_a_large_reworded_page():
+    import time
+
+    from src.compiler.core import KnowledgeCompiler
+
+    source = [f"{i}번째 항목은 원본 폴더에 사람이 넣는 자료를 모두 담아 두는 곳이라고 설명한다." for i in range(1000)]
+    body = "\n".join(["# X", *(s.replace("자료를", "자료") for s in source)])
+    started = time.perf_counter()
+    assert KnowledgeCompiler._only_source_text(body, "\n".join(source), near=True)
+    assert time.perf_counter() - started < 5
+
+
+def test_empty_retract_keeps_a_file_where_the_user_added_a_remark_to_a_source_line(ws, capsys):
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("X", LONG)), merged(f"# X\n\n{LONG}")])).compile_source("a.txt")
+    wiki_file = read_wiki_file(_path(ws, "X"))
+    write_wiki_file(_path(ws, "X"), wiki_file.frontmatter, f"# X\n\n{LONG} 실제론 안 함.")
+    before = _bytes(_path(ws, "X"))
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    capsys.readouterr()
+    assert ws.compiler(FakeLLM([merged("# X")])).remove_source("a.txt") is True
+    assert _bytes(_path(ws, "X")) == before
+    assert "그대로 두었습니다" in capsys.readouterr().err
