@@ -129,7 +129,7 @@ def test_context_manager(tmp_path):
 
 
 def test_new_db_sets_schema_version(temp_db):
-    assert temp_db.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert temp_db.conn.execute("PRAGMA user_version").fetchone()[0] == 4
 
 def test_old_schema_db_is_rejected(tmp_path):
     p = tmp_path / "old.db"
@@ -210,8 +210,8 @@ def test_placeholder_helpers(temp_db):
     assert [r["title"] for r in temp_db.list_catalog()] == ["A", "P"]
 
 
-def test_new_database_is_schema_v3_with_user_edited_flag(temp_db):
-    assert temp_db.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+def test_new_database_is_schema_v4_with_user_edited_flag(temp_db):
+    assert temp_db.conn.execute("PRAGMA user_version").fetchone()[0] == 4
     doc_id = temp_db.upsert_document("A", "A.md", "c", 1)
     assert temp_db.get_document("A")["user_edited"] == 0
     assert temp_db.upsert_document("A", "A.md", "c2", 2, user_edited=1) == doc_id
@@ -239,7 +239,7 @@ def test_v2_database_is_migrated_and_existing_documents_count_as_user_edited(tmp
     conn.commit()
     conn.close()
     with WikiDatabase(path) as db:
-        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert db.get_document("Old")["user_edited"] == 1
         db.upsert_document("New", "New.md", "c", 1)
         assert db.get_document("New")["user_edited"] == 0
@@ -256,10 +256,10 @@ def test_interrupted_v2_migration_can_be_resumed(tmp_path):
     db.conn.commit()
     db.close()
     again = WikiDatabase(path)
-    assert again.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert again.conn.execute("PRAGMA user_version").fetchone()[0] == 4
     assert again.get_document("A")["user_edited"] == 1
     again.close()
-    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == 3
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == 4
 
 
 def test_migration_does_not_flag_again_when_another_opener_already_migrated(tmp_path):
@@ -274,9 +274,189 @@ def test_migration_does_not_flag_again_when_another_opener_already_migrated(tmp_
 
 def test_late_migration_refuses_a_database_that_is_already_newer(tmp_path):
     db = WikiDatabase(str(tmp_path / "newer.db"))
-    db.conn.execute("PRAGMA user_version = 4")
+    db.conn.execute("PRAGMA user_version = 5")
     db.conn.commit()
     with pytest.raises(SchemaVersionError):
         db._migrate_v2_to_v3()
     assert not db.conn.in_transaction
     db.close()
+
+
+def _versions(db):
+    return db.conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _tables(conn):
+    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def test_new_database_is_v4_with_cross_checks(tmp_path):
+    with WikiDatabase(str(tmp_path / "n.db")) as db:
+        assert _versions(db) == 4
+        assert "cross_checks" in _tables(db.conn)
+
+
+def test_v3_database_is_upgraded_and_keeps_data(tmp_path):
+    path = str(tmp_path / "v3.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE sources (id INTEGER PRIMARY KEY AUTOINCREMENT, filepath TEXT UNIQUE NOT NULL,
+                              hash TEXT NOT NULL, compiled_at TEXT);
+        CREATE TABLE documents (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT UNIQUE NOT NULL,
+                                filepath TEXT NOT NULL, content TEXT, summary TEXT, mtime INTEGER NOT NULL,
+                                has_conflict INTEGER NOT NULL DEFAULT 0, conflict_reason TEXT,
+                                is_placeholder INTEGER NOT NULL DEFAULT 0,
+                                user_edited INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE contributions (source_id INTEGER NOT NULL, document_id INTEGER NOT NULL,
+                                    content TEXT NOT NULL, PRIMARY KEY (source_id, document_id));
+        CREATE TABLE links (source_id INTEGER, target_id INTEGER, PRIMARY KEY (source_id, target_id));
+        INSERT INTO documents (title, filepath, content, mtime) VALUES ('Old', 'Old.md', 'c', 1);
+        PRAGMA user_version = 3;
+    """)
+    conn.commit()
+    conn.close()
+    with WikiDatabase(path) as db:
+        assert _versions(db) == 4
+        assert "cross_checks" in _tables(db.conn)
+        doc = db.get_document("Old")
+        assert doc["content"] == "c" and doc["user_edited"] == 0
+    with WikiDatabase(path) as again:
+        assert _versions(again) == 4
+
+
+def test_v2_database_is_upgraded_to_v4(tmp_path):
+    path = str(tmp_path / "v2.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE sources (id INTEGER PRIMARY KEY AUTOINCREMENT, filepath TEXT UNIQUE NOT NULL,
+                              hash TEXT NOT NULL, compiled_at TEXT);
+        CREATE TABLE documents (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT UNIQUE NOT NULL,
+                                filepath TEXT NOT NULL, content TEXT, summary TEXT, mtime INTEGER NOT NULL,
+                                has_conflict INTEGER NOT NULL DEFAULT 0, conflict_reason TEXT,
+                                is_placeholder INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE contributions (source_id INTEGER NOT NULL, document_id INTEGER NOT NULL,
+                                    content TEXT NOT NULL, PRIMARY KEY (source_id, document_id));
+        CREATE TABLE links (source_id INTEGER, target_id INTEGER, PRIMARY KEY (source_id, target_id));
+        INSERT INTO documents (title, filepath, content, mtime) VALUES ('Old', 'Old.md', 'c', 1);
+        PRAGMA user_version = 2;
+    """)
+    conn.commit()
+    conn.close()
+    with WikiDatabase(path) as db:
+        assert _versions(db) == 4
+        assert "cross_checks" in _tables(db.conn)
+        assert db.get_document("Old")["user_edited"] == 1
+
+
+def _three_docs(db):
+    a = db.upsert_document("Alpha", "Alpha.md", "a", 1)
+    b = db.upsert_document("Beta", "Beta.md", "b", 1)
+    c = db.upsert_document("Gamma", "Gamma.md", "c", 1)
+    return a, b, c
+
+
+def test_cross_check_round_trip_and_ordering(temp_db):
+    db = temp_db
+    a, b, c = _three_docs(db)
+    findings = [{"quote_a": "x", "quote_b": "y", "reason": "r"}]
+    db.save_cross_check(a, b, "ha", "hb", findings)
+    rows = db.list_cross_checks()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["findings"] == findings
+    assert (row["doc_a_id"], row["doc_b_id"]) == (a, b)
+    assert (row["title_a"], row["title_b"]) == ("Alpha", "Beta")
+    assert (row["filepath_a"], row["filepath_b"]) == ("Alpha.md", "Beta.md")
+    assert (row["hash_a"], row["hash_b"]) == ("ha", "hb")
+    assert row["checked_at"]
+    db.save_cross_check(a, b, "ha2", "hb2", [])
+    rows = db.list_cross_checks()
+    assert len(rows) == 1 and rows[0]["hash_a"] == "ha2" and rows[0]["findings"] == []
+    assert db.list_cross_checks(doc_id=c) == []
+    assert len(db.list_cross_checks(doc_id=a)) == 1
+    assert len(db.list_cross_checks(doc_id=b)) == 1
+    with pytest.raises(ValueError):
+        db.save_cross_check(b, a, "x", "y", [])
+    with pytest.raises(ValueError):
+        db.save_cross_check(a, a, "x", "y", [])
+
+
+def test_list_cross_checks_orders_by_titles_of_a_then_b(temp_db):
+    db = temp_db
+    z = db.upsert_document("Zed", "Zed.md", "z", 1)
+    m = db.upsert_document("Mid", "Mid.md", "m", 1)
+    y = db.upsert_document("Yak", "Yak.md", "y", 1)
+    db.save_cross_check(z, y, "1", "2", [])
+    db.save_cross_check(z, m, "1", "2", [])
+    db.save_cross_check(m, y, "1", "2", [])
+    rows = db.list_cross_checks()
+    assert [(r["title_a"], r["title_b"]) for r in rows] == [
+        ("Mid", "Yak"), ("Zed", "Mid"), ("Zed", "Yak"),
+    ]
+
+
+def test_cross_checks_cascade_when_a_document_is_deleted(temp_db):
+    db = temp_db
+    a, b, c = _three_docs(db)
+    db.save_cross_check(a, b, "1", "2", [])
+    db.save_cross_check(a, c, "1", "2", [])
+    db.delete_document(b)
+    assert [(r["doc_a_id"], r["doc_b_id"]) for r in db.list_cross_checks()] == [(a, c)]
+
+
+def test_delete_and_clear_cross_checks(temp_db):
+    db = temp_db
+    a, b, c = _three_docs(db)
+    db.save_cross_check(a, b, "1", "2", [])
+    db.save_cross_check(a, c, "1", "2", [])
+    db.save_cross_check(b, c, "1", "2", [])
+    db.delete_cross_check(a, b)
+    assert len(db.list_cross_checks()) == 2
+    db.clear_cross_checks()
+    assert db.list_cross_checks() == []
+
+
+def test_related_pairs_from_links_and_shared_sources(temp_db):
+    db = temp_db
+    a = db.upsert_document("A", "A.md", "a", 1)
+    b = db.upsert_document("B", "B.md", "b", 1)
+    c = db.upsert_document("C", "C.md", "c", 1)
+    d = db.upsert_document("D", "D.md", "d", 1)
+    e = db.upsert_document("E", "E.md", "e", 1)
+    p = db.upsert_document("P", "P.md", "", 1, is_placeholder=1)
+    db.add_link(a, b)
+    db.add_link(b, a)
+    db.add_link(a, p)
+    db.add_link(a, a)
+    s = db.upsert_source("raw/s.txt", "h")
+    db.set_contribution(s, c, "x")
+    db.set_contribution(s, d, "y")
+    db.set_contribution(s, a, "z")  # A, B 링크 + 같은 원본 공유 -> A,B는 한 번, (A,C),(A,D)도 생김
+    pairs = db.list_related_pairs()
+    assert pairs == sorted(set(pairs))
+    expected = {(a, b), (c, d), (a, c), (a, d)}
+    assert set(pairs) == expected
+    assert len(pairs) == len(expected)
+    assert all(x < y for x, y in pairs)
+    assert not any(e in pair or p in pair for pair in pairs)
+
+
+def test_related_pairs_pair_linked_and_sharing_source_counted_once(temp_db):
+    db = temp_db
+    a = db.upsert_document("A", "A.md", "a", 1)
+    b = db.upsert_document("B", "B.md", "b", 1)
+    db.add_link(a, b)
+    s = db.upsert_source("raw/s.txt", "h")
+    db.set_contribution(s, a, "x")
+    db.set_contribution(s, b, "y")
+    assert db.list_related_pairs() == [(a, b)]
+
+
+def test_list_check_documents_excludes_placeholders(temp_db):
+    db = temp_db
+    db.upsert_document("Beta", "Beta.md", "b", 1)
+    db.upsert_document("Alpha", "Alpha.md", "a", 1)
+    db.upsert_document("P", "P.md", "", 1, is_placeholder=1)
+    docs = db.list_check_documents()
+    assert [d["title"] for d in docs] == ["Alpha", "Beta"]
+    assert set(docs[0]) == {"id", "title", "filepath"}

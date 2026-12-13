@@ -1,10 +1,11 @@
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class SchemaVersionError(RuntimeError):
@@ -12,10 +13,10 @@ class SchemaVersionError(RuntimeError):
 
 
 class WikiDatabase:
-    """위키 메타데이터(원본, 문서, 기여분, 링크)를 저장하는 SQLite 래퍼."""
+    """위키 메타데이터(원본, 문서, 기여분, 링크, 문서 간 모순 점검 결과)를 저장하는 SQLite 래퍼."""
 
     def __init__(self, db_path: str) -> None:
-        """DB를 열고 현재 스키마를 보장한다(v2 DB는 v3으로 올린다).
+        """DB를 열고 현재 스키마를 보장한다(v2·v3 DB는 v4로 올린다).
 
         Args:
             db_path: SQLite 파일 경로. 상위 디렉터리는 필요하면 생성한다.
@@ -78,6 +79,10 @@ class WikiDatabase:
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
         if has_documents and version == 2:
             self._migrate_v2_to_v3()
+            self._migrate_v3_to_v4()
+            return
+        if has_documents and version == 3:
+            self._migrate_v3_to_v4()
             return
         if has_documents and version != SCHEMA_VERSION:
             raise SchemaVersionError(
@@ -120,6 +125,18 @@ class WikiDatabase:
                 FOREIGN KEY (source_id) REFERENCES documents(id) ON DELETE CASCADE,
                 FOREIGN KEY (target_id) REFERENCES documents(id) ON DELETE CASCADE
             )""",
+            """CREATE TABLE IF NOT EXISTS cross_checks (
+                doc_a_id INTEGER NOT NULL,
+                doc_b_id INTEGER NOT NULL,
+                hash_a TEXT NOT NULL,
+                hash_b TEXT NOT NULL,
+                findings TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                PRIMARY KEY (doc_a_id, doc_b_id),
+                CHECK (doc_a_id < doc_b_id),
+                FOREIGN KEY (doc_a_id) REFERENCES documents(id) ON DELETE CASCADE,
+                FOREIGN KEY (doc_b_id) REFERENCES documents(id) ON DELETE CASCADE
+            )""",
         ]
         for stmt in statements:
             self.conn.execute(stmt)
@@ -142,7 +159,7 @@ class WikiDatabase:
             version = self.conn.execute("PRAGMA user_version").fetchone()[0]
             if version != 2:
                 self.conn.commit()
-                if version != SCHEMA_VERSION:
+                if version not in (3, SCHEMA_VERSION):
                     raise SchemaVersionError(
                         f"DB 스키마 버전({version})이 현재 버전({SCHEMA_VERSION})과 다릅니다."
                     )
@@ -153,6 +170,46 @@ class WikiDatabase:
                     "ALTER TABLE documents ADD COLUMN user_edited INTEGER NOT NULL DEFAULT 0"
                 )
             self.conn.execute("UPDATE documents SET user_edited = 1")
+            self.conn.execute("PRAGMA user_version = 3")
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    def _migrate_v3_to_v4(self) -> None:
+        """v3 DB에 `cross_checks` 표를 만들고 버전을 4로 기록한다.
+
+        표 생성과 버전 기록을 트랜잭션 하나로 묶는다. 표가 이미 있는데 버전만 3인 DB도 다시
+        실행하면 마저 올라간다. 잠금을 기다리는 사이 다른 연결이 이미 올렸다면 아무것도 하지 않는다.
+
+        Raises:
+            SchemaVersionError: 잠금 뒤 읽은 버전이 3도 4도 아닐 때.
+        """
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != 3:
+                self.conn.commit()
+                if version != SCHEMA_VERSION:
+                    raise SchemaVersionError(
+                        f"DB 스키마 버전({version})이 현재 버전({SCHEMA_VERSION})과 다릅니다."
+                    )
+                return
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS cross_checks (
+                doc_a_id INTEGER NOT NULL,
+                doc_b_id INTEGER NOT NULL,
+                hash_a TEXT NOT NULL,
+                hash_b TEXT NOT NULL,
+                findings TEXT NOT NULL,
+                checked_at TEXT NOT NULL,
+                PRIMARY KEY (doc_a_id, doc_b_id),
+                CHECK (doc_a_id < doc_b_id),
+                FOREIGN KEY (doc_a_id) REFERENCES documents(id) ON DELETE CASCADE,
+                FOREIGN KEY (doc_b_id) REFERENCES documents(id) ON DELETE CASCADE
+            )"""
+            )
             self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self.conn.commit()
         except BaseException:
@@ -426,6 +483,126 @@ class WikiDatabase:
             (target_id,),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    # ---- 문서 간 모순 점검 ----
+
+    def list_check_documents(self) -> list[dict[str, Any]]:
+        """점검 대상(자리표시가 아닌) 문서의 id, title, filepath를 제목순으로 반환한다."""
+        rows = self.conn.execute(
+            "SELECT id, title, filepath FROM documents WHERE is_placeholder = 0 ORDER BY title"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_related_pairs(self) -> list[tuple[int, int]]:
+        """서로 이어진 문서 쌍(작은 id, 큰 id)을 정렬하여 반환한다.
+
+        한쪽이 다른 쪽을 링크하거나, 같은 원본이 두 문서 모두에 기여한 쌍이다. 자리표시 문서가
+        낀 쌍, 자기 자신과의 쌍, 중복은 없다.
+
+        Returns:
+            (작은 id, 큰 id) 튜플 목록.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT MIN(l.source_id, l.target_id) AS a, MAX(l.source_id, l.target_id) AS b
+            FROM links l
+            JOIN documents ds ON ds.id = l.source_id AND ds.is_placeholder = 0
+            JOIN documents dt ON dt.id = l.target_id AND dt.is_placeholder = 0
+            WHERE l.source_id != l.target_id
+            UNION
+            SELECT c1.document_id AS a, c2.document_id AS b
+            FROM contributions c1
+            JOIN contributions c2
+              ON c1.source_id = c2.source_id AND c1.document_id < c2.document_id
+            JOIN documents d1 ON d1.id = c1.document_id AND d1.is_placeholder = 0
+            JOIN documents d2 ON d2.id = c2.document_id AND d2.is_placeholder = 0
+            ORDER BY a, b
+            """
+        ).fetchall()
+        return [(int(r["a"]), int(r["b"])) for r in rows]
+
+    def save_cross_check(
+        self,
+        doc_a_id: int,
+        doc_b_id: int,
+        hash_a: str,
+        hash_b: str,
+        findings: list[dict[str, str]],
+    ) -> None:
+        """문서 쌍의 가장 최근 비교 결과를 저장(upsert)한다.
+
+        Args:
+            doc_a_id: 두 문서 중 작은 id.
+            doc_b_id: 두 문서 중 큰 id.
+            hash_a: 비교 당시 a 문서 본문의 지문.
+            hash_b: 비교 당시 b 문서 본문의 지문.
+            findings: 모순 항목(`quote_a`, `quote_b`, `reason`) 목록. 없으면 빈 목록.
+
+        Raises:
+            ValueError: doc_a_id가 doc_b_id보다 작지 않을 때.
+        """
+        if doc_a_id >= doc_b_id:
+            raise ValueError("doc_a_id는 doc_b_id보다 작아야 합니다.")
+        now = datetime.now(timezone.utc).isoformat()
+        with self.transaction():
+            self.conn.execute(
+                """
+                INSERT INTO cross_checks
+                    (doc_a_id, doc_b_id, hash_a, hash_b, findings, checked_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(doc_a_id, doc_b_id) DO UPDATE SET
+                    hash_a=excluded.hash_a,
+                    hash_b=excluded.hash_b,
+                    findings=excluded.findings,
+                    checked_at=excluded.checked_at
+                """,
+                (doc_a_id, doc_b_id, hash_a, hash_b,
+                 json.dumps(findings, ensure_ascii=False), now),
+            )
+
+    def list_cross_checks(self, doc_id: Optional[int] = None) -> list[dict[str, Any]]:
+        """저장된 점검 결과를 (title_a, title_b) 순으로 반환한다.
+
+        Args:
+            doc_id: 주면 이 문서가 낀 행만 반환한다.
+
+        Returns:
+            doc_a_id, doc_b_id, title_a, title_b, filepath_a, filepath_b, hash_a, hash_b,
+            findings(목록으로 해석), checked_at 키를 가진 딕셔너리 목록.
+        """
+        sql = """
+            SELECT c.doc_a_id, c.doc_b_id,
+                   da.title AS title_a, db.title AS title_b,
+                   da.filepath AS filepath_a, db.filepath AS filepath_b,
+                   c.hash_a, c.hash_b, c.findings, c.checked_at
+            FROM cross_checks c
+            JOIN documents da ON da.id = c.doc_a_id
+            JOIN documents db ON db.id = c.doc_b_id
+        """
+        params: tuple[Any, ...] = ()
+        if doc_id is not None:
+            sql += " WHERE c.doc_a_id = ? OR c.doc_b_id = ?"
+            params = (doc_id, doc_id)
+        sql += " ORDER BY da.title, db.title"
+        result: list[dict[str, Any]] = []
+        for row in self.conn.execute(sql, params).fetchall():
+            item = dict(row)
+            item["findings"] = json.loads(item["findings"])
+            result.append(item)
+        return result
+
+    def delete_cross_check(self, doc_a_id: int, doc_b_id: int) -> None:
+        """문서 쌍 한 건의 점검 결과를 삭제한다."""
+        with self.transaction():
+            self.conn.execute(
+                "DELETE FROM cross_checks WHERE doc_a_id = ? AND doc_b_id = ?",
+                (doc_a_id, doc_b_id),
+            )
+
+    def clear_cross_checks(self) -> None:
+        """모든 점검 결과를 삭제한다."""
+        with self.transaction():
+            self.conn.execute("DELETE FROM cross_checks")
 
     def close(self) -> None:
         """DB 연결을 닫는다."""

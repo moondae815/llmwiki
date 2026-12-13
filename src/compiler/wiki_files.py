@@ -1,5 +1,6 @@
 """위키 마크다운 파일의 안전한 프론트매터 읽기·쓰기와 원자적 교체."""
 import codecs
+import hashlib
 import os
 import shutil
 import uuid
@@ -71,6 +72,20 @@ def read_wiki_file(path: str) -> WikiFile | None:
                 return WikiFile(frontmatter, "\n".join(lines[i + 1:]).strip(), error)
         return WikiFile({}, text.strip(), True)
     return WikiFile({}, text.strip())
+
+
+def body_fingerprint(body: str) -> str:
+    """위키 문서 본문의 지문(UTF-8 SHA-256 16진수)을 계산한다.
+
+    `read_wiki_file`이 이미 줄바꿈을 통일하므로 `WikiFile.body`를 그대로 넣는다.
+
+    Args:
+        body: `WikiFile.body`(머리말을 뺀 본문).
+
+    Returns:
+        64자 16진수 문자열.
+    """
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def has_user_keys(frontmatter: dict[str, Any]) -> bool:

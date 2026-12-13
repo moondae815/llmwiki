@@ -5,6 +5,7 @@ import pytest
 
 from src.compiler.wiki_files import (
     WikiFileError,
+    body_fingerprint,
     build_frontmatter,
     read_wiki_file,
     write_wiki_file,
@@ -130,3 +131,13 @@ def test_strip_compiler_keys_leaves_other_files_untouched(tmp_path, text) -> Non
     path.write_bytes(text.encode("utf-8"))
     assert strip_compiler_keys(str(path)) is False and _raw(path) == text.encode("utf-8")
     assert strip_compiler_keys(str(tmp_path / "없음.md")) is False
+
+
+def test_body_fingerprint_ignores_frontmatter_and_newline_style(tmp_path):
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    a.write_bytes("---\ntitle: A\n---\n\n# A\n\n본문\n".encode())
+    b.write_bytes("---\r\ntitle: A\r\nsummary: 다름\r\n---\r\n\r\n# A\r\n\r\n본문\r\n".encode())
+    fa, fb = read_wiki_file(str(a)), read_wiki_file(str(b))
+    assert body_fingerprint(fa.body) == body_fingerprint(fb.body)
+    assert body_fingerprint(fa.body) != body_fingerprint(fa.body + "!")
+    assert len(body_fingerprint("")) == 64
