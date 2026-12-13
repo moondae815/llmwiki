@@ -1,4 +1,5 @@
 """위키 마크다운 파일의 안전한 프론트매터 읽기·쓰기와 원자적 교체."""
+import codecs
 import os
 import shutil
 import uuid
@@ -126,8 +127,6 @@ def write_wiki_file(path: str, frontmatter: dict[str, Any], body: str) -> None:
     Returns:
         None.
     """
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
     content = (
         "---\n"
         + yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False)
@@ -135,10 +134,62 @@ def write_wiki_file(path: str, frontmatter: dict[str, Any], body: str) -> None:
         + body
         + "\n"
     )
+    _replace_file(path, content.encode("utf-8"))
+
+
+def strip_compiler_keys(path: str) -> bool:
+    """위키 파일의 프론트매터에서 컴파일러가 쓴 항목(제목 제외)만 걷어낸다.
+
+    컴파일러가 더는 추적하지 않게 된 파일에 지워진 내용의 요약·원본 목록·모순 표시가 남지 않게 한다.
+    `title`과 사용자가 넣은 키는 남긴다. 닫는 `---` 줄부터 파일 끝까지는 바이트 그대로 둔다
+    (BOM과 줄바꿈 방식도 유지). 프론트매터가 없거나 해석할 수 없는 파일, UTF-8이 아닌 파일은 건드리지 않는다.
+
+    Args:
+        path: 위키 파일 경로.
+
+    Returns:
+        파일을 고쳐 썼으면 True, 걷어낼 것이 없거나 건드리지 않았으면 False.
+    """
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return False
+    bom = codecs.BOM_UTF8 if raw.startswith(codecs.BOM_UTF8) else b""
+    try:
+        lines = raw[len(bom):].decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        return False
+    marker = ("---", "---\r")
+    if lines[0] not in marker:
+        return False
+    close = next((i for i in range(1, len(lines)) if lines[i] in marker), None)
+    if close is None:
+        return False
+    try:
+        data = yaml.safe_load("\n".join(line.removesuffix("\r") for line in lines[1:close]))
+    except yaml.YAMLError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    kept = {key: value for key, value in data.items() if key == "title" or key not in _COMPILER_KEYS}
+    if len(kept) == len(data):
+        return False
+    newline = "\r\n" if lines[0].endswith("\r") else "\n"
+    block = yaml.safe_dump(kept, allow_unicode=True, sort_keys=False) if kept else ""
+    text = "---" + newline + block.replace("\n", newline) + "\n".join(lines[close:])
+    _replace_file(path, bom + text.encode("utf-8"))
+    return True
+
+
+def _replace_file(path: str, data: bytes) -> None:
+    """파일을 같은 폴더의 임시 파일을 거쳐 원자적으로 바꾼다(상위 폴더가 없으면 만들고, 파일 모드는 유지)."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
     tmp = os.path.join(directory, f".{os.path.basename(path)}.{uuid.uuid4().hex}.tmp")
     try:
-        with open(tmp, "x", encoding="utf-8", newline="\n") as f:
-            f.write(content)
+        with open(tmp, "xb") as f:
+            f.write(data)
         if os.path.exists(path):
             shutil.copymode(path, tmp)
         os.replace(tmp, path)

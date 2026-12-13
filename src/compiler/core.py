@@ -36,6 +36,7 @@ from src.compiler.wiki_files import (
     WikiFileError,
     build_frontmatter,
     has_user_keys,
+    strip_compiler_keys,
     read_wiki_file,
     write_wiki_file,
 )
@@ -310,7 +311,8 @@ class _DocTask:
         other_chars: 이 원본을 뺀 다른 기여 원본들의 저장된 기여분 길이 합.
         other_contents: 이 원본을 뺀 다른 기여 원본들의 저장된 기여분(병합 호출에 '반드시 유지'로 알린다).
         user_edited: 사용자가 이 문서에 손댄 적이 있는지(이번에 직접 고친 본문에서 출발했거나 DB에 기록됨).
-        keep_file: True면 DB 기록만 지우고 파일은 그대로 둔다(직접 고친 문서의 빈 철회 결과).
+        keep_file: True면 DB 기록만 지우고 파일의 본문은 그대로 둔다(직접 고친 문서의 빈 철회 결과).
+            프론트매터에서는 컴파일러가 쓴 요약·원본 목록·모순 표시만 걷어낸다.
         rebuild: True면 다른 원본의 내용을 지킬 수 없어 문서를 지우고 기여 원본들을 다시 컴파일한다.
     """
 
@@ -516,7 +518,8 @@ class KnowledgeCompiler:
             if task.keep_file:
                 print(
                     f"경고 ({source_key}): 사용자가 직접 고친 문서 '{task.title}'에서 이 원본의 내용을 걷어내자 "
-                    f"남는 내용이 없지만, 파일은 지우지 않고 그대로 두었습니다. "
+                    f"남는 내용이 없지만, 파일은 지우지 않고 본문을 그대로 두었습니다"
+                    f"(머리말의 요약·원본 목록·모순 표시는 걷어냈습니다). "
                     f"이 파일은 이제 컴파일러가 추적하지 않습니다: {task.path}",
                     file=sys.stderr,
                 )
@@ -1166,7 +1169,7 @@ class KnowledgeCompiler:
 
         `source_hash`가 None이면 원본 해시를 기록하는 대신 `sources` 행을 지운다.
         `requeue`의 원본들은 저장된 해시를 비워 다음 실행에서 다시 컴파일되게 한다.
-        `keep_file`인 삭제 작업은 DB 기록만 지우고 파일은 그대로 둔다.
+        `keep_file`인 삭제 작업은 DB 기록만 지우고 파일의 본문은 그대로 둔다(프론트매터의 컴파일러 항목만 걷어낸다).
         파일 작업에서 예외가 나면 트랜잭션 전체가 롤백된다. 예외는 잡지 않고 올린다.
 
         Raises:
@@ -1245,6 +1248,8 @@ class KnowledgeCompiler:
                 write_wiki_file(m.task.path, frontmatter, bodies[m.task.title][0])
             for task in deletions:
                 if task.keep_file:
+                    # 본문은 그대로 두고, 지워진 내용을 설명하는 요약·원본 목록·모순 표시만 걷어낸다.
+                    strip_compiler_keys(task.path)
                     continue
                 try:
                     os.remove(task.path)

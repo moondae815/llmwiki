@@ -623,7 +623,8 @@ def test_empty_retract_keeps_the_file_when_the_page_has_other_text(ws, capsys):
     before = _bytes(_path(ws, "X"))
     capsys.readouterr()
     assert ws.compiler(FakeLLM([merged("# X")])).remove_source("a.txt") is True
-    assert _bytes(_path(ws, "X")) == before and ws.db.get_document("X") is None
+    after = _bytes(_path(ws, "X"))
+    assert after.split(b"\n---\n", 1)[1] == before.split(b"\n---\n", 1)[1] and ws.db.get_document("X") is None
     assert "그대로 두었습니다" in capsys.readouterr().err
 
 
@@ -723,7 +724,8 @@ def test_empty_retract_keeps_a_file_where_the_user_added_a_remark_to_a_source_li
     os.remove(os.path.join(ws.raw_dir, "a.txt"))
     capsys.readouterr()
     assert ws.compiler(FakeLLM([merged("# X")])).remove_source("a.txt") is True
-    assert _bytes(_path(ws, "X")) == before
+    after = _bytes(_path(ws, "X"))
+    assert after.split(b"\n---\n", 1)[1] == before.split(b"\n---\n", 1)[1]
     assert "그대로 두었습니다" in capsys.readouterr().err
 
 
@@ -982,3 +984,29 @@ def test_server_side_error_is_still_retried(ws):
     llm = FakeLLM([_StatusError(500), _StatusError(429), plan(("X", SA)), merged(f"# X\n\n{SA}")])
     compiler = ws.compiler(llm)
     assert compiler.compile_source("a.txt") and compiler.aborted is None
+
+
+# ---- 19. 남겨 둔 파일의 머리말에서 컴파일러 항목을 걷어낸다 ----
+
+def _after_frontmatter(raw: bytes) -> bytes:
+    return raw.split(b"\n---\n", 1)[1]
+
+
+def test_kept_file_loses_the_summary_and_sources_of_the_removed_source(ws, capsys):
+    _flagged_page_with_a_reworded_sentence(ws, extra="\n\n중요")
+    wiki_file = read_wiki_file(_path(ws, "X"))
+    write_wiki_file(_path(ws, "X"), {**wiki_file.frontmatter, "tags": ["내것"]}, wiki_file.body)
+    before = _bytes(_path(ws, "X"))
+    assert b"summary:" in before and b"a.txt" in before
+    assert ws.compiler(FakeLLM([merged("# X")])).remove_source("a.txt") is True
+    after = _bytes(_path(ws, "X"))
+    assert _after_frontmatter(after) == _after_frontmatter(before)
+    assert read_wiki_file(_path(ws, "X")).frontmatter == {"title": "X", "tags": ["내것"]}
+    assert ws.db.get_document("X") is None
+
+
+def test_kept_file_with_unreadable_frontmatter_is_left_exactly_as_it_is(ws):
+    before = _page_with_broken_frontmatter(ws)
+    os.remove(os.path.join(ws.raw_dir, "a.txt"))
+    assert ws.compiler(FakeLLM([merged("# X")])).remove_source("a.txt") is True
+    assert _bytes(_path(ws, "X")) == before

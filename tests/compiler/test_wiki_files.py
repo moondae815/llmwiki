@@ -92,3 +92,41 @@ def test_write_new_file_uses_umask_mode(tmp_path):
         f.write("x")
     write_wiki_file(str(tmp_path / "F.md"), {"title": "F"}, "# F")
     assert os.stat(tmp_path / "F.md").st_mode & 0o777 == os.stat(ref).st_mode & 0o777
+
+
+# ---- 남겨 둔 파일의 머리말 정리 ----
+
+def _raw(path) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def test_strip_compiler_keys_removes_only_compiler_keys_and_keeps_the_rest_byte_for_byte(tmp_path) -> None:
+    from src.compiler.wiki_files import read_wiki_file, strip_compiler_keys
+
+    path = tmp_path / "X.md"
+    rest = "\r\n\r\n# X\r\n\r\n내 메모  \r\n\r\n---\r\n\r\n끝\r\n\r\n\r\n".encode("utf-8")
+    head = ("---\r\ntitle: X\r\nsummary: 옛 요약이\r\n  두 줄이다\r\nsources:\r\n- a.txt\r\n"
+            "conflict: true\r\nconflict_reason: 사유\r\ntags:\r\n- 내것\r\n---").encode("utf-8")
+    path.write_bytes(b"\xef\xbb\xbf" + head + rest)
+    assert strip_compiler_keys(str(path)) is True
+    raw = _raw(path)
+    assert raw.startswith(b"\xef\xbb\xbf---\r\n") and raw.endswith(b"---" + rest)
+    assert b"\n" not in raw.replace(b"\r\n", b"")
+    assert read_wiki_file(str(path)).frontmatter == {"title": "X", "tags": ["내것"]}
+    assert strip_compiler_keys(str(path)) is False and _raw(path) == raw   # 더 걷어낼 것이 없다
+
+
+@pytest.mark.parametrize("text", [
+    "# X\n\n머리말 없음\n",
+    "---\ntags: [내것, : bad\nsummary: 요약\n---\n\n# X\n",      # 해석할 수 없는 머리말
+    "---\nsummary: 요약\n\n# 닫는 줄 없음\n",
+    "---\ntitle: X\ntags: [a]\n---\n\n# X\n",                     # 컴파일러 항목이 제목뿐
+])
+def test_strip_compiler_keys_leaves_other_files_untouched(tmp_path, text) -> None:
+    from src.compiler.wiki_files import strip_compiler_keys
+
+    path = tmp_path / "X.md"
+    path.write_bytes(text.encode("utf-8"))
+    assert strip_compiler_keys(str(path)) is False and _raw(path) == text.encode("utf-8")
+    assert strip_compiler_keys(str(tmp_path / "없음.md")) is False

@@ -144,7 +144,9 @@ def test_user_edited_but_nothing_left_is_kept_untracked(ws, response, capsys):  
     capsys.readouterr()
     assert c.remove_source("a.txt") is True
     with open(rag_path, "rb") as f:
-        assert f.read() == before
+        after = f.read()
+    assert after.split(b"\n---\n", 1)[1] == before.split(b"\n---\n", 1)[1]   # 본문은 그대로
+    assert read_wiki_file(rag_path).frontmatter == {"title": "RAG"}             # 옛 요약·원본 목록은 걷어냄
     assert llm.count("wiki_merge") == 1 and ws.db.get_document("RAG") is None
     assert ws.db.get_source_id("a.txt") is None
     err = capsys.readouterr().err
@@ -160,7 +162,9 @@ def test_user_edited_linked_document_with_nothing_left_becomes_placeholder_file_
         before = f.read()
     assert ws.compiler(FakeLLM([merged("")])).remove_source("a.txt") is True
     with open(rag_path, "rb") as f:
-        assert f.read() == before
+        after = f.read()
+    assert after.split(b"\n---\n", 1)[1] == before.split(b"\n---\n", 1)[1]
+    assert read_wiki_file(rag_path).frontmatter == {"title": "RAG"}
     d = ws.db.get_document("RAG")
     assert d["is_placeholder"] == 1 and ws.db.count_contributors(d["id"]) == 0
     assert ws.db.get_source_id("a.txt") is None
