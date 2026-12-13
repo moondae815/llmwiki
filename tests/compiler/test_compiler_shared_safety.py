@@ -725,3 +725,57 @@ def test_empty_retract_keeps_a_file_where_the_user_added_a_remark_to_a_source_li
     assert ws.compiler(FakeLLM([merged("# X")])).remove_source("a.txt") is True
     assert _bytes(_path(ws, "X")) == before
     assert "그대로 두었습니다" in capsys.readouterr().err
+
+
+# ---- 14. 조사처럼 보이지만 조사가 아닌 끝 글자 (여섯 번째 검토) ----
+
+PARTICLE_CONTRIB = "\n\n".join([
+    "직원은 모두 십이 명이 근무하고 있다.", "회의실 온도는 항상 30도 이하로 유지한다.",
+    "두 버전 사이에 차이 없음이 확인되었다.", "직원들의 피로 문제가 계속 제기되었다.",
+    "버전 1과 2를 모두 지원한다고 한다.", "값은 조항 (가) 항목을 따른다고 한다.",
+    "서버는 장애가 나면 자동으로 재시작한다.", "자세한 내용은 [[인도]] 문서를 참고한다.",
+    "하나 둘 셋 넷은 숫자다.",
+])
+
+
+@pytest.mark.parametrize("line", [
+    "직원은 모두 십 명이 근무하고 있다.",          # 십이 → 십
+    "회의실 온도는 항상 30 이하로 유지한다.",       # 30도 → 30
+    "두 버전 사이에 차 없음이 확인되었다.",         # 차이 → 차
+    "직원들의 피 문제가 계속 제기되었다.",          # 피로 → 피
+    "버전 12를 모두 지원한다고 한다.",              # 1과 2 → 12
+    "값은 조항 () 항목을 따른다고 한다.",           # (가) → ()
+    "서버는 장애가 나면 자동으로 재시도 작한다.",   # 낱말 가운데에 넣은 글자
+    "자세한 내용은 [[인]] 문서를 참고한다.",
+    "서버가 장애가 나면 자동으로 재시작한다.",      # 조사를 바꿈
+    "서버 장애가 나면 자동 재시작한다.",            # 조사 둘을 뺌
+    "하나 둘 셋 넷 숫자다.",                        # 8자보다 짧은 문장
+])
+def test_near_mode_rejects_edits_that_only_look_like_a_particle(line):
+    from src.compiler.core import KnowledgeCompiler
+
+    assert not KnowledgeCompiler._only_source_text(f"# X\n\n{line}", PARTICLE_CONTRIB, near=True)
+
+
+@pytest.mark.parametrize("line", [
+    "서버는 장애가 나면 자동 재시작한다.",           # 두 글자 조사(으로)
+    "서버는 장애 나면 자동으로 재시작한다.",
+    "**서버**는 장애가 나면 자동으로 재시작한다.",
+    "두 버전 사이에 차이 없음 확인되었다.",
+])
+def test_near_mode_accepts_a_real_particle_difference(line):
+    from src.compiler.core import KnowledgeCompiler
+
+    assert KnowledgeCompiler._only_source_text(f"# X\n\n{line}", PARTICLE_CONTRIB, near=True)
+
+
+def test_near_mode_stays_fast_on_one_very_long_unpunctuated_line():
+    import time
+
+    from src.compiler.core import KnowledgeCompiler
+
+    source = " ".join(f"항목{i}은" for i in range(20000))
+    started = time.perf_counter()
+    assert not KnowledgeCompiler._only_source_text(f"# X\n\n{source} 틀림", source, near=True)
+    assert KnowledgeCompiler._only_source_text(f"# X\n\n{source}", source, near=True)
+    assert time.perf_counter() - started < 5

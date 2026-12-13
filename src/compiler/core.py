@@ -44,10 +44,13 @@ SHARED_MIN_LENGTH_RATIO = 0.3
 MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
 NEAR_COPY_MIN_CHARS = 8  # 이보다 짧은 문장은 완전히 같아야 한다.
+NEAR_COPY_MAX_WORDS = 200  # 낱말이 이보다 많은 문장은 완전히 같아야 한다(변형을 낱말 수만큼 만들기 때문).
 # 낱말 끝에서 하나가 빠지거나 붙어도 '조금 고쳐 쓴 것'으로 보는 조사. 뜻을 좁히거나 뒤집는 말(만, 안, 못 등)은 넣지 않는다.
+# 조사를 뗀 나머지는 한글·영문·숫자로 된 두 글자 이상이고 숫자로 끝나지 않아야 한다(십이→십, 30도→30, (가)→()를 막는다).
 _PARTICLE_AT_WORD_END = re.compile(
-    r"^(.+?)(으로|에서|은|는|이|가|을|를|의|에|도|로|와|과)([.,!?:;)\]\"'*`]*)$"
+    r"^([가-힣A-Za-z0-9]+?[가-힣A-Za-z])(으로|에서|은|는|이|가|을|를|의|에|도|로|와|과)([.,!?:;)\]\"']*)$"
 )
+_EMPHASIS_MARKS = re.compile(r"[|*`]")
 MIN_KEY_CHARS = 5  # 공백과 표·강조 기호를 뗀 뒤 이보다 짧은 문장도 비교하지 않는다.
 ADD_MAX_MISSING_RATIO = 0.2  # 새로 반영할 내용의 문장 가운데 병합 결과에서 빠져도 되는 최대 비율.
 ADD_MIN_SENTENCES_FOR_SLACK = 3  # 문장이 이 수 이상이면 비율과 상관없이 한 문장까지는 빠져도 된다.
@@ -589,7 +592,8 @@ class KnowledgeCompiler:
         조금이라도 고쳐 쓴 문서는 거짓이 되어 철회 병합으로 넘어간다(안전한 쪽).
 
         `near`가 참이면 '같다' 대신 '거의 같다'로 본다: `NEAR_COPY_MIN_CHARS`자 이상인 문장은 기여분의 어떤
-        문장과 낱말 하나의 끝에 붙은 조사 하나(`_PARTICLE_AT_WORD_END`)만 다르면 통과한다. 모델이 조사
+        문장과 낱말 하나의 끝에 붙은 조사 하나(`_PARTICLE_AT_WORD_END`)만 다르고 나머지 낱말과 띄어쓰기 자리가
+        모두 같으면 통과한다. 모델이 조사
         하나를 빼거나 붙여 고쳐 쓴 문장을 받아들이기 위한 것으로, 모델이 '남는 내용이 없다'고 답한 뒤에만
         쓴다(명세 5.4절). 그 밖의 차이(낱말을 넣거나 빼거나 바꿈, 숫자·기호, 앞뒤에 붙인 말)는 다른 글로 본다.
 
@@ -604,22 +608,27 @@ class KnowledgeCompiler:
         """
         known_text: set[str] = set()
         known_symbols: set[str] = set()
-        reduced: set[str] = set()  # 기여분의 문장에서 조사 하나를 뺀 모양들.
+        source_sentences: list[str] = []
         for line in retract.split("\n"):
             symbols, whole, sentences = KnowledgeCompiler._line_keys(line)
             known_symbols.add(symbols)
             known_text.update([whole, *(key for key, _ in sentences)])
-            if near:
-                for _, text in sentences:
-                    reduced.update(KnowledgeCompiler._without_one_particle(text))
+            source_sentences.extend(text for _, text in sentences)
+
+        spaced_known: set[str] = set()  # 기여분의 문장을 낱말 사이 한 칸으로 적은 모양.
+        reduced: set[str] = set()  # 기여분의 문장에서 조사 하나를 뺀 모양. 처음 필요할 때 만든다.
 
         def known(key: str, text: str) -> bool:
             if key in known_text:
                 return True
             if not near or len(key) < NEAR_COPY_MIN_CHARS:
                 return False
-            return key in reduced or any(
-                variant in known_text for variant in KnowledgeCompiler._without_one_particle(text)
+            if not spaced_known:
+                for source in source_sentences:
+                    spaced_known.add(" ".join(KnowledgeCompiler._words(source)))
+                    reduced.update(KnowledgeCompiler._without_one_particle(source))
+            return " ".join(KnowledgeCompiler._words(text)) in reduced or any(
+                variant in spaced_known for variant in KnowledgeCompiler._without_one_particle(text)
             )
 
         title_seen = False
@@ -641,23 +650,38 @@ class KnowledgeCompiler:
         return True
 
     @staticmethod
-    def _without_one_particle(sentence: str) -> set[str]:
-        """한 문장에서 낱말 끝의 조사 하나를 뺀 모양들을 열쇠로 돌려준다.
+    def _words(sentence: str) -> list[str]:
+        """한 문장을 강조·표 기호를 뗀 낱말 목록으로 나눈다.
 
         Args:
             sentence: 본문 또는 기여분의 한 문장.
 
         Returns:
-            조사로 끝나는 낱말마다 그 조사 하나만 뺀 문장의 열쇠. 조사를 떼면 낱말이 남지 않는 경우는 뺀다.
+            공백으로 나눈 낱말들(링크는 라벨로 바꾸고, 기호만 있던 낱말은 뺀다).
         """
-        words = _plain(sentence).split()
+        return [w for w in (_EMPHASIS_MARKS.sub("", word) for word in _plain(sentence).split()) if w]
+
+    @staticmethod
+    def _without_one_particle(sentence: str) -> set[str]:
+        """한 문장에서 낱말 끝의 조사 하나를 뺀 모양들을 돌려준다.
+
+        Args:
+            sentence: 본문 또는 기여분의 한 문장.
+
+        Returns:
+            조사로 끝나는 낱말마다 그 조사 하나만 뺀 문장(낱말 사이 한 칸). 조사를 뗀 나머지가 낱말답지 않거나
+            (`_PARTICLE_AT_WORD_END`) 문장의 낱말이 `NEAR_COPY_MAX_WORDS`개를 넘으면 만들지 않는다.
+        """
+        words = KnowledgeCompiler._words(sentence)
         variants: set[str] = set()
+        if len(words) > NEAR_COPY_MAX_WORDS:
+            return variants
         for index, word in enumerate(words):
             match = _PARTICLE_AT_WORD_END.match(word)
-            if match is None or not _key(match.group(1)):
+            if match is None:
                 continue
             shorter = [*words[:index], match.group(1) + match.group(3), *words[index + 1:]]
-            variants.add(_key(" ".join(shorter)))
+            variants.add(" ".join(shorter))
         return variants
 
     @staticmethod
