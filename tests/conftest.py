@@ -7,7 +7,9 @@ from typing import Any, Callable, Iterator
 import pytest
 
 from src.compiler.core import CompilerSettings, KnowledgeCompiler
+from src.compiler.crosscheck import CrossChecker
 from src.compiler.database import WikiDatabase
+from src.compiler.wiki_files import write_wiki_file
 
 
 class FakeLLM:
@@ -98,6 +100,65 @@ def merged(body: str, summary: str = "요약", conflict: bool = False, reason: s
 def cross(*items: tuple[str, str, str]) -> dict[str, Any]:
     """문서 비교 응답을 만든다. items는 (quote_a, quote_b, reason)."""
     return {"conflicts": [{"quote_a": a, "quote_b": b, "reason": r} for a, b, r in items]}
+
+
+QA = "청크는 200~300 토큰으로 자른다."
+QB = "청크 크기는 800~1000 토큰이 적당하다."
+A = f"# A\n\n{QA}"
+B = f"# B\n\n{QB}"
+QC = "임베딩 차원은 768이다."
+QD = "임베딩 차원은 1536이다."
+C = f"# C\n\n{QC}"
+D = f"# D\n\n{QD}"
+HIT = cross((QA, QB, "범위가 다르다"))
+HIT_CD = cross((QC, QD, "차원이 다르다"))
+BAD = cross(("문서 어디에도 없는 문장입니다.", QB, "범위가 다르다"))
+
+
+def _path(ws: Any, title: str) -> str:
+    return os.path.join(ws.wiki_dir, f"{title}.md")
+
+
+def _write(ws: Any, title: str, body: str, summary: str = "요약") -> None:
+    write_wiki_file(_path(ws, title), {"title": title, "summary": summary}, body)
+
+
+def _doc(ws: Any, title: str, body: str, links: tuple[str, ...] = (), source: str | None = None) -> int:
+    """위키 파일을 쓰고 DB를 맞춘다. links는 이미 있는 문서 제목들(이 문서에서 그쪽으로 링크)."""
+    _write(ws, title, body)
+    doc_id = ws.db.upsert_document(title, f"{title}.md", body, 0, summary="요약")
+    for target in links:
+        ws.db.add_link(doc_id, ws.db.get_document(target)["id"])
+    if source is not None:
+        source_id = ws.db.upsert_source(source, "h")
+        ws.db.set_contribution(source_id, doc_id, body)
+    return doc_id
+
+
+def _checker(ws: Any, llm: Any, **settings: Any) -> CrossChecker:
+    return CrossChecker(ws.wiki_dir, ws.db, llm, CompilerSettings(**settings))
+
+
+def _snapshot(ws: Any) -> dict[str, bytes]:
+    result: dict[str, bytes] = {}
+    for name in sorted(os.listdir(ws.wiki_dir)):
+        with open(os.path.join(ws.wiki_dir, name), "rb") as f:
+            result[name] = f.read()
+    return result
+
+
+def _ab(ws: Any) -> tuple[int, int]:
+    a = _doc(ws, "A", A)
+    b = _doc(ws, "B", B, links=("A",))
+    return a, b
+
+
+def _chain(ws: Any) -> tuple[int, int, int, int]:
+    """A–B, B–C, C–D가 링크로 이어진 문서 넷."""
+    a, b = _ab(ws)
+    c = _doc(ws, "C", C, links=("B",))
+    d = _doc(ws, "D", D, links=("C",))
+    return a, b, c, d
 
 
 @pytest.fixture

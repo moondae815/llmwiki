@@ -5,24 +5,13 @@ from typing import Any
 
 import pytest
 
-from src.compiler.core import CompilerSettings
 from src.compiler.crosscheck import CheckReport, Conflict, CrossChecker, read_body, valid_conflicts
 from src.compiler.prompts import CROSS_CHECK_SCHEMA_NAME
-from src.compiler.wiki_files import body_fingerprint, write_wiki_file
-from conftest import FakeLLM, cross
-
-QA = "청크는 200~300 토큰으로 자른다."
-QB = "청크 크기는 800~1000 토큰이 적당하다."
-A = f"# A\n\n{QA}"
-B = f"# B\n\n{QB}"
-QC = "임베딩 차원은 768이다."
-QD = "임베딩 차원은 1536이다."
-C = f"# C\n\n{QC}"
-D = f"# D\n\n{QD}"
-HIT = cross((QA, QB, "범위가 다르다"))
-HIT_CD = cross((QC, QD, "차원이 다르다"))
-BAD = cross(("문서 어디에도 없는 문장입니다.", QB, "범위가 다르다"))
-
+from src.compiler.wiki_files import body_fingerprint
+from conftest import (
+    A, B, BAD, C, D, HIT, HIT_CD, QA, QB, QC, QD,
+    FakeLLM, _ab, _chain, _checker, _doc, _path, _snapshot, _write, cross,
+)
 
 class _StatusError(Exception):
     """OpenAI SDK의 APIStatusError처럼 status_code를 가진 오류."""
@@ -30,52 +19,6 @@ class _StatusError(Exception):
     def __init__(self, status_code: int) -> None:
         super().__init__(f"Error code: {status_code}")
         self.status_code = status_code
-
-
-def _path(ws: Any, title: str) -> str:
-    return os.path.join(ws.wiki_dir, f"{title}.md")
-
-
-def _write(ws: Any, title: str, body: str, summary: str = "요약") -> None:
-    write_wiki_file(_path(ws, title), {"title": title, "summary": summary}, body)
-
-
-def _doc(ws: Any, title: str, body: str, links: tuple[str, ...] = (), source: str | None = None) -> int:
-    """위키 파일을 쓰고 DB를 맞춘다. links는 이미 있는 문서 제목들(이 문서에서 그쪽으로 링크)."""
-    _write(ws, title, body)
-    doc_id = ws.db.upsert_document(title, f"{title}.md", body, 0, summary="요약")
-    for target in links:
-        ws.db.add_link(doc_id, ws.db.get_document(target)["id"])
-    if source is not None:
-        source_id = ws.db.upsert_source(source, "h")
-        ws.db.set_contribution(source_id, doc_id, body)
-    return doc_id
-
-
-def _checker(ws: Any, llm: Any, **settings: Any) -> CrossChecker:
-    return CrossChecker(ws.wiki_dir, ws.db, llm, CompilerSettings(**settings))
-
-
-def _snapshot(ws: Any) -> dict[str, bytes]:
-    result: dict[str, bytes] = {}
-    for name in sorted(os.listdir(ws.wiki_dir)):
-        with open(os.path.join(ws.wiki_dir, name), "rb") as f:
-            result[name] = f.read()
-    return result
-
-
-def _ab(ws: Any) -> tuple[int, int]:
-    a = _doc(ws, "A", A)
-    b = _doc(ws, "B", B, links=("A",))
-    return a, b
-
-
-def _chain(ws: Any) -> tuple[int, int, int, int]:
-    """A–B, B–C, C–D가 링크로 이어진 문서 넷."""
-    a, b = _ab(ws)
-    c = _doc(ws, "C", C, links=("B",))
-    d = _doc(ws, "D", D, links=("C",))
-    return a, b, c, d
 
 
 def _run(checker: CrossChecker, **kwargs: Any) -> tuple[CheckReport, list[str], list[str]]:
@@ -279,6 +222,16 @@ def test_fatal_status_stops_and_keeps_earlier_results(ws):
     assert len(llm.calls) == 2
     assert [(r["doc_a_id"], r["doc_b_id"]) for r in ws.db.list_cross_checks()] == [(a, b)]
     assert lines == ["비교 1/3: A ↔ B — 모순 1건", "비교 2/3: B ↔ C — 실패"]
+
+
+def test_after_an_abort_a_pair_with_a_valid_row_counts_as_skipped(ws):
+    _, _, c, d = _chain(ws)
+    ws.db.save_cross_check(c, d, body_fingerprint(C), body_fingerprint(D), [])
+    llm = FakeLLM([_StatusError(401)])
+    result, lines, _ = _run(_checker(ws, llm))
+    assert (result.compared, result.failed, result.skipped, result.unprocessed) == (0, 1, 1, 1)
+    assert len(llm.calls) == 1
+    assert lines == ["비교 1/3: A ↔ B — 실패", "비교 3/3: C ↔ D — 건너뜀(변경 없음)"]
 
 
 def test_keyboard_interrupt_keeps_earlier_results(ws):

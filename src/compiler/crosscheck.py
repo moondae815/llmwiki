@@ -240,13 +240,14 @@ class CrossChecker:
         )
         total = len(pairs)
         for index, (a, b) in enumerate(pairs, 1):
-            if self.aborted is not None:
-                outcome.unprocessed = total - index + 1
-                break
             prefix = f"비교 {index}/{total}: {titles[a]} ↔ {titles[b]} — "
             if (a, b) in stored:
                 outcome.skipped += 1
                 report(prefix + "건너뜀(변경 없음)")
+                continue
+            if self.aborted is not None:
+                # 중단 뒤에도 유효한 결과가 있는 쌍은 건너뜀으로 센다. 호출이 필요했을 쌍만 처리 안 함이다.
+                outcome.unprocessed += 1
                 continue
             findings = self._compare(a, b, titles, bodies, warn)
             if findings is None:
