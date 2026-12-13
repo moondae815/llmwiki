@@ -27,7 +27,7 @@ foreach ($v in "3.11", "3.12", "3.13") {
 ```powershell
 python --version        # 3.11, 3.12, 3.13 가운데 하나여야 한다. 명령이 없으면 py --version 을 써 본다
 python -m pip install --no-index --find-links wheelhouse -r requirements.txt
-python -m pytest -q     # 376개쯤 통과, 2개 건너뜀
+python -m pytest -q     # 460개쯤 통과, 2개 건너뜀
 ```
 
 - `python`이 없고 `py`만 있으면 아래 명령의 `python`을 모두 `py`로 바꾼다.
