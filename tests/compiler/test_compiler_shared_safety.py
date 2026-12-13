@@ -301,3 +301,53 @@ def test_revise_that_drops_another_sources_sentence_is_rejected(ws):
     assert llm.count("wiki_merge") == 2
     body = read_wiki_file(_path(ws, "청크_크기")).body
     assert A_SENT in body and b2 in body and B_SENT not in body
+
+
+# ---- 7. 새로 반영할 내용이 병합 결과에서 빠지면 거부한다 ----
+
+P1 = "LLM 위키는 원본 자료를 주제별 문서로 정리해 두는 방식이다."
+P2 = "원본 폴더는 사람이 넣는 자료를 담는다."
+P3 = "위키 폴더는 모델이 쓰고 고치는 문서를 담는다."
+P4 = "목차 문서는 모든 문서의 제목과 요약을 담는다."
+P5 = "바뀐 원본만 다시 처리하는 것을 증분 컴파일이라 한다."
+FULL = f"{P1}\n\n## 구성\n\n- {P2}\n- {P3}\n- {P4}\n\n## 증분 컴파일\n\n{P5}"
+
+
+def test_create_that_drops_most_of_the_new_content_is_rejected_and_retried(ws):
+    ws.write("a.txt", "a")
+    llm = FakeLLM([plan(("위키", FULL)), merged(f"# 위키\n\n{P1}"), merged(f"# 위키\n\n{FULL}")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    users = _merge_users(llm)
+    assert len(users) == 2
+    assert P2 in users[1].split("이전 응답이 거부된 이유", 1)[1]
+    body = read_wiki_file(_path(ws, "위키")).body
+    assert all(p in body for p in (P1, P2, P3, P4, P5))
+
+
+def test_create_that_keeps_dropping_new_content_fails_the_source(ws, capsys):
+    ws.write("a.txt", "a")
+    llm = FakeLLM([plan(("위키", FULL))] + [merged(f"# 위키\n\n{P1}")] * 3)
+    capsys.readouterr()
+    assert ws.compiler(llm).compile_source("a.txt") is False
+    assert not os.path.exists(_path(ws, "위키")) and ws.db.get_source_hash("a.txt") is None
+    assert "빠졌습니다" in capsys.readouterr().err
+
+
+def test_new_content_may_gain_links_change_list_markers_and_lose_one_sentence_in_five(ws):
+    ws.write("t.txt", "t")
+    assert ws.compiler(FakeLLM([plan(("목차", "목차 설명 문장입니다.")), merged("# 목차\n\n목차 설명 문장입니다.")])).compile_source("t.txt")
+    ws.write("a.txt", "a")
+    body = f"# 위키\n\n{P1}\n\n## 구성\n\n* {P2}\n* {P3}\n* {P4.replace('목차', '[[목차]]', 1)}"   # P5 하나만 빠짐
+    llm = FakeLLM([plan(("위키", FULL)), merged(body)])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert llm.count("wiki_merge") == 1
+
+
+def test_append_that_drops_the_new_content_is_rejected(ws):
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("위키", P1)), merged(f"# 위키\n\n{P1}")])).compile_source("a.txt")
+    ws.write("b.txt", "b")
+    add = f"{P2}\n\n{P3}"
+    llm = FakeLLM([plan(("위키", add)), merged(f"# 위키\n\n{P1}\n\n{P2}"), merged(f"# 위키\n\n{P1}\n\n{P2}\n\n{P3}")])
+    assert ws.compiler(llm).compile_source("b.txt")
+    assert llm.count("wiki_merge") == 2 and P3 in read_wiki_file(_path(ws, "위키")).body

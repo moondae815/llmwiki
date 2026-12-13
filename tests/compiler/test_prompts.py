@@ -99,3 +99,9 @@ def test_merge_prompt_forbids_links_from_merely_related_words() -> None:
     assert "주제 자체" in system
     assert "관련" in system and "링크하지 않습니다" in system
     assert "[[LLM_위키_패턴|언어 모델]]" in system   # 잘못된 링크의 예
+
+
+def test_merge_prompt_says_same_subheadings_are_merged() -> None:
+    """현재 본문에 이미 있는 소제목은 되풀이하지 않고 그 아래에 내용을 넣는다는 규칙이 있다."""
+    system, _ = build_merge_prompt("A", "CUR", None, "NEW", None)
+    assert "같은 소제목" in system and "두 번" in system
