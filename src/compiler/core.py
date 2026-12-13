@@ -45,8 +45,9 @@ SUMMARY_MAX_CHARS = 200
 APPEND_MIN_LENGTH_RATIO = 0.5
 # 다른 기여 원본이 있는 문서의 개정·철회 결과가 지켜야 할 최소 길이(다른 원본 기여분 길이 합 대비).
 SHARED_MIN_LENGTH_RATIO = 0.3
-# 다시 시도해도 결과가 같은 HTTP 상태(인증 실패, 결제 필요, 권한 없음, 주소·모델 이름 틀림).
-FATAL_STATUS_CODES = frozenset({401, 402, 403, 404})
+# 다시 시도해도 결과가 같은 HTTP 상태(인증 실패, 결제 필요, 주소·모델 이름 틀림).
+# 403은 넣지 않는다: 게이트웨이가 요청 하나만 막을 때(입력 검열 등)도 쓰여, 그 원본 뒤의 원본이 영영 막힐 수 있다.
+FATAL_STATUS_CODES = frozenset({401, 402, 404})
 MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
 NEAR_COPY_MIN_CHARS = 8  # 이보다 짧은 문장은 완전히 같아야 한다.
@@ -394,6 +395,8 @@ class KnowledgeCompiler:
         self.stats = CompileStats()
         # LLM 서버가 설정·계정 문제로 요청을 거부했으면 그 이유. 이후의 호출은 보내지 않는다.
         self.aborted: str | None = None
+        # 이번 실행에서 아주 사라진 문서 제목들. 실행 끝에 `unlink_removed_pages`가 처리한다.
+        self._removed_titles: set[str] = set()
 
     # ---- 공개 API ----
 
@@ -537,6 +540,8 @@ class KnowledgeCompiler:
         if source_hash is not None and any(t.rebuild and t.op is DocOp.REVISE for t in deletions):
             source_hash = ""  # 지운 문서에 이 원본의 내용도 다시 넣어야 하므로 다음 실행에서 다시 컴파일한다.
         self._apply(source_key, source_hash, merged, deletions, requeue)
+        # 아주 사라진 문서(다시 만들려고 지운 공유 문서는 제외)는 실행 끝에 링크를 정리할 후보로 적어 둔다.
+        self._removed_titles |= {task.title for task in deletions if not task.others}
         for task in deletions:
             if task.keep_file:
                 print(
@@ -1206,10 +1211,6 @@ class KnowledgeCompiler:
         # 써 둔 링크 등)으로만 허용한다. 모델이 지어낸 대상은 링크를 풀어 미작성 문서가 쌓이지 않게 한다.
         # 모델이 새로 건 링크는 표시 글자가 대상 문서를 이름으로 가리킬 때만 남긴다(제목과 같거나 포함
         # 관계이거나, 대상 본문에서 제목 뒤 괄호에 적힌 별칭). 병합 전 본문에 있던 링크는 그대로 둔다.
-        # 이번에 아주 사라지는 문서(다시 만들려고 지우는 공유 문서는 제외)로 가는 링크는, 사용자가 손댄 적
-        # 없는 문서에서는 모델이 건 것뿐이므로 푼다. 손댄 문서의 링크는 두고 대상을 자리표시로 바꾼다.
-        gone = {task.title for task in deletions if not task.rebuild and not task.others}
-        unlinked = self._unlink_gone(gone, all_titles, {*own_titles, *(t.title for t in deletions)})
         new_bodies = {m.task.title: m.result.body for m in merged}
         target_bodies: dict[str, str] = {}
 
@@ -1225,8 +1226,7 @@ class KnowledgeCompiler:
             already = rewrite_links(before, all_titles)[1]
             had = link_pairs(before, all_titles)
             bodies[m.task.title] = rewrite_links(
-                m.result.body.strip(), all_titles,
-                allowed={*all_titles, *already} - (set() if m.task.user_edited or m.task.user_keys else gone),
+                m.result.body.strip(), all_titles, allowed={*all_titles, *already},
                 keep=lambda title, label, had=had: (
                     (title, label) in had or label_names_title(title, label, target_body(title))
                 ),
@@ -1259,9 +1259,6 @@ class KnowledgeCompiler:
                     self.db.set_contribution(source_id, doc_ids[m.task.title], m.task.add or "")
             for title, (_, targets) in bodies.items():
                 self._replace_links(doc_ids[title], title, targets, now)
-            for u in unlinked:
-                self.db.update_document_content(u.doc_id, u.body, now)
-                self._replace_links(u.doc_id, u.title, u.targets, now)
             self._delete_documents(deletions, now)
             for path in requeue:
                 self.db.upsert_source(path, "")
@@ -1269,6 +1266,11 @@ class KnowledgeCompiler:
                 self.db.delete_source(source_key)
             if merged or deletions:
                 self.db.delete_orphan_placeholders()
+            for task in deletions:
+                if task.keep_file:
+                    # 본문은 그대로 두고, 지워진 내용을 설명하는 요약·원본 목록·모순 표시만 걷어낸다.
+                    # 실패할 수 있는 쓰기이므로 다른 파일을 쓰거나 지우기 전에 한다.
+                    strip_compiler_keys(task.path)
             for m in merged:
                 r = m.result
                 frontmatter = build_frontmatter(
@@ -1277,25 +1279,59 @@ class KnowledgeCompiler:
                     r.conflict_detected, r.conflict_reason,
                 )
                 write_wiki_file(m.task.path, frontmatter, bodies[m.task.title][0])
-            for u in unlinked:
-                if file_fingerprint(u.path) != u.fingerprint:
-                    raise SourceCompileError(
-                        f"컴파일 중에 파일이 수정되었습니다: 문서 '{u.title}' ({u.path}). "
-                        "이 원본은 반영하지 않았으며 다음 실행에서 다시 처리합니다."
-                    )
-                write_wiki_file(u.path, u.frontmatter, u.body)
             for task in deletions:
                 if task.keep_file:
-                    # 본문은 그대로 두고, 지워진 내용을 설명하는 요약·원본 목록·모순 표시만 걷어낸다.
-                    strip_compiler_keys(task.path)
                     continue
                 try:
                     os.remove(task.path)
                 except FileNotFoundError:
                     pass
 
+    def unlink_removed_pages(self) -> list[str]:
+        """이번 실행에서 사라진 뒤 돌아오지 않은 문서로 가는 링크를, 손댄 적 없는 문서에서 푼다.
+
+        모든 원본을 처리한 뒤에 한 번 부른다. 원본 하나를 처리할 때 바로 풀면, 같은 실행의 다른 원본이
+        그 문서를 다시 만드는 경우(원본 파일의 이름을 바꾼 경우 등) 링크를 영영 잃는다. 사라진 문서가
+        다시 생겼거나(자리표시가 아님) 아무도 링크하지 않으면 할 일이 없다. 손댄 문서의 링크는 그대로 두며,
+        그 대상은 자리표시("미작성")로 남는다. 모델 호출은 없다.
+
+        고쳐 쓸 파일이 읽은 뒤에 바뀌었으면 아무것도 쓰지 않는다. 실패하면 사유를 stderr에 출력하고
+        DB를 되돌린다(링크는 미작성으로 남는다).
+
+        Returns:
+            링크를 풀어 다시 쓴 문서의 제목들(제목순).
+        """
+        removed, self._removed_titles = self._removed_titles, set()
+        gone = set()
+        for title in removed:
+            row = self.db.get_document(title)
+            if row is not None and row["is_placeholder"]:
+                gone.add(title)
+        if not gone:
+            return []
+        try:
+            all_titles = [item["title"] for item in self.db.list_catalog()]
+            unlinked = self._unlink_gone(gone, all_titles, set())
+            now = int(time.time())
+            with self.db.transaction():
+                for u in unlinked:
+                    self.db.update_document_content(u.doc_id, u.body, now)
+                    self._replace_links(u.doc_id, u.title, u.targets, now)
+                self.db.delete_orphan_placeholders()
+                for u in unlinked:   # 쓰기 전에 모두 확인한다: 하나라도 바뀌었으면 아무 파일도 쓰지 않는다.
+                    if file_fingerprint(u.path) != u.fingerprint:
+                        raise SourceCompileError(
+                            f"링크를 정리하는 중에 파일이 수정되었습니다: 문서 '{u.title}' ({u.path})."
+                        )
+                for u in unlinked:
+                    write_wiki_file(u.path, u.frontmatter, u.body)
+        except (SourceCompileError, WikiFileError, OSError, sqlite3.Error) as e:
+            print(f"경고: 지워진 문서로 가는 링크를 정리하지 못했습니다(미작성으로 남습니다): {e}", file=sys.stderr)
+            return []
+        return sorted(u.title for u in unlinked)
+
     def _unlink_gone(self, gone: set[str], all_titles: list[str], skip: set[str]) -> list[_Unlinked]:
-        """사라지는 문서를 링크하는, 손댄 적 없는 다른 문서들에서 그 링크를 푼 결과를 만든다(쓰지는 않는다).
+        """사라진 문서를 링크하는, 손댄 적 없는 다른 문서들에서 그 링크를 푼 결과를 만든다(쓰지는 않는다).
 
         손댄 적 없는 문서란 `user_edited`가 0이고, 디스크 본문이 DB 본문과 같고, 프론트매터에 사용자 키가
         없는(해석할 수 있는) 문서다. 그런 문서의 링크는 모두 모델이 건 것이다. 코드 안의 `[[...]]`와

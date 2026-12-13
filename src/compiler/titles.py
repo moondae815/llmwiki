@@ -79,16 +79,14 @@ def _links_outside_code(body: str) -> Iterable[tuple[re.Match[str], bool]]:
     줄 맨 앞이나 공백 뒤의 `!`가 붙은 `![[그림.png]]`가 끼워 넣기(이미지 등)다. 글자나 코드 바로 뒤의
     느낌표("중요하다![[문서]]")는 끼워 넣기가 아니다.
     """
-    spans = _code_spans(body)
-    index = 0
-    for match in _LINK_PATTERN.finditer(body):
-        start = match.start()
-        while index < len(spans) and spans[index][1] <= start:
-            index += 1
-        if index < len(spans) and spans[index][0] <= start:
-            continue
-        embed = start >= 1 and body[start - 1] == "!" and (start == 1 or body[start - 2].isspace())
-        yield match, embed
+    # 코드가 아닌 구간마다 따로 찾는다: 글의 `[[`가 뒤따르는 코드 안의 `]]`와 짝지어지면 안 된다.
+    pos = 0
+    for begin, end in [*_code_spans(body), (len(body), len(body))]:
+        for match in _LINK_PATTERN.finditer(body, pos, begin):
+            start = match.start()
+            embed = start >= 1 and body[start - 1] == "!" and (start == 1 or body[start - 2].isspace())
+            yield match, embed
+        pos = end
 
 
 def embed_targets(body: str) -> set[str]:
@@ -122,7 +120,7 @@ def replace_wikilinks(body: str, render: Callable[[str, str], str]) -> str:
     """컴파일러가 링크로 다루는 `[[대상]]`·`[[대상|표시]]`만 `render`의 결과로 바꾼다.
 
     코드 블록과 인라인 코드 안의 것, 끼워 넣기(`![[...]]`)는 그대로 둔다. 뷰어가 컴파일러와 같은
-    기준으로 링크를 그리는 데 쓴다.
+    기준으로 링크를 그리는 데 쓴다. 대상이 빈 것(`[[ ]]`, `[[|표시]]`)은 그대로 둔다.
 
     Args:
         body: 마크다운 본문.
@@ -133,6 +131,8 @@ def replace_wikilinks(body: str, render: Callable[[str, str], str]) -> str:
     """
     def _replace(match: re.Match[str]) -> str:
         target, sep, label = match.group(1).partition("|")
+        if not target.strip():
+            return match.group(0)
         return render(target.strip(), label.strip() if sep else target.strip())
 
     return _sub_links(_replace, body)
@@ -292,9 +292,10 @@ _KOREAN_ENDINGS = frozenset({
     "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과", "만", "란", "들", "인",
     "으로", "에서", "에는", "에도", "에서는", "으로는", "이란", "처럼", "와의", "과의", "이다", "이며", "입니다",
 })
-_LABEL_ENDINGS = frozenset(
-    _KOREAN_ENDINGS | {a + b for a in _KOREAN_ENDINGS for b in _KOREAN_ENDINGS} | {"s", "es"}
+_KOREAN_LABEL_ENDINGS = frozenset(
+    _KOREAN_ENDINGS | {a + b for a in _KOREAN_ENDINGS for b in _KOREAN_ENDINGS}
 )
+_LABEL_ENDINGS = frozenset(_KOREAN_LABEL_ENDINGS | {"s", "es"})
 _HANGUL = re.compile(r"[가-힣]")
 
 
@@ -364,11 +365,18 @@ def label_names_title(title: str, label: str, target_body: str) -> bool:
     if len(shown) < 2 or not name:
         return False
     title_words, label_words = _name_words(title), _name_words(label)
-    # 한글 한 글자 제목은 낱말로 들어 있다는 것만으로는 인정하지 않는다('이' 문서와 '이 문서').
-    one_hangul = len(name) < 2 and _HANGUL.fullmatch(name) is not None
-    if not one_hangul and (_words_within(label_words, title_words, label_is_inner=True) or _words_within(
+    if len(name) < 2:
+        # 한 글자 제목은 우연히 맞기 쉽다. 한글은 같을 때만 인정하고('이' 문서와 '이 문서'), 그 밖의 글자는
+        # 띄어 쓴 낱말로 따로 나오거나 거기에 한국어 조사·어미가 붙은 경우만 인정한다
+        # ('C 언어', 'C의'. 'C-3PO', 'Cs', 'A/B 테스트'는 아니다).
+        if _HANGUL.fullmatch(name):
+            return False
+        spaced = [w.strip(".:;!?\"'“”‘’*`<>「」『』《》〈〉…~()（）[],，") for w in re.split(r"[\s_]+", unicodedata.normalize("NFC", label).lower())]
+        if any(w == name or (w.startswith(name) and w[len(name):] in _KOREAN_LABEL_ENDINGS) for w in spaced):
+            return True
+    elif _words_within(label_words, title_words, label_is_inner=True) or _words_within(
         title_words, label_words, label_is_inner=False
-    )):
+    ):
         return True
     pattern = re.compile(
         r"[\s_]*".join(re.escape(ch) for ch in name) + r"[\s*_`]*[(（]([^)）]*)[)）]", re.IGNORECASE

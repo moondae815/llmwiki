@@ -137,3 +137,29 @@ def test_render_body_escapes_link_text_and_targets() -> None:
     html = render_body("[[it's|<b>x</b>]] \ue0000\ue001")
     assert "<b>x</b>" not in html and "&lt;b&gt;x&lt;/b&gt;" in html
     assert "loadDocument('it's')" not in html and html.count("<a ") == 1
+
+
+def test_render_body_keeps_inline_markdown_in_labels() -> None:
+    from src.viewer.main import render_body
+
+    html = render_body("[[A|**굵게**]] 와 [[B|*기울임*]]")
+    assert "loadDocument('A')\"><strong>굵게</strong></a>" in html
+    assert "loadDocument('B')\"><em>기울임</em></a>" in html
+
+
+def test_render_body_does_not_put_a_link_inside_an_attribute() -> None:
+    from src.viewer.main import render_body
+
+    html = render_body("[x]([[A]]) 와 ![alt]([[B|b]])")
+    assert 'href="<a' not in html and 'src="<a' not in html and html.count("loadDocument") == 0
+    assert "\ue000" not in html and "\ue001" not in html and "\ue002" not in html
+
+
+def test_render_body_escapes_targets_for_script_url_and_html() -> None:
+    from src.viewer.main import render_body
+
+    assert "loadDocument('a\\\\\\&#x27;b')" in render_body("[[a\\'b]]")
+    percent = render_body("[[%27);alert(1);//]]")
+    assert "loadDocument('%2527);alert(1);//')" in percent
+    assert "loadDocument" not in render_body("[[ ]] 와 [[|x]]")
+    assert "loadDocument('a b')" in render_body("[[a\nb]]")

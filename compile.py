@@ -83,6 +83,10 @@ def run(
             )
             break
 
+    if not failed:
+        # 지워진 문서로 가는 링크는 실행 끝에, 그 문서가 끝내 돌아오지 않았을 때만 푼다. 실패한 원본이
+        # 있으면 그 원본이 다음 실행에서 문서를 다시 만들 수 있으므로 풀지 않는다(미작성으로 남는다).
+        compiler.unlink_removed_pages()
     compiler.update_index_file()
     print(f"완료: 삭제 {len(scan.deleted)}개, 변경·신규 {len(scan.changed)}개 처리, 실패 {len(failed)}개")
     for line in compiler.stats.lines():

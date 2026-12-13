@@ -280,3 +280,32 @@ def test_indented_and_tabbed_fences_close() -> None:
     tabbed = "- 항목\n\n\t```\n\t[[a]]\n\t```\n\n뒤의 [[Ghost]]"
     assert rewrite_links(tabbed, [], allowed=[]) == (tabbed.replace("[[Ghost]]", "Ghost"), [])
     assert normalize_headings("X", "# X\n\n    ```\n# X\n    ```\n\n## X\n\n끝") == "# X\n\n    ```\n# X\n    ```\n\n끝"
+
+
+# ---- 네 커밋의 검토 지적 ----
+
+def test_link_match_never_reaches_into_code() -> None:
+    from src.compiler.titles import link_pairs, rewrite_links
+
+    body = "bash 조건식은 [[ 로 시작한다.\n\n```bash\nif [[ -f x ]]; then echo; fi\n```"
+    assert rewrite_links(body, [], allowed=[]) == (body, [])
+    assert rewrite_links(body, []) == (body, [])
+    inline = "여는 [[ 와 `a ]] b` 그리고 [[Ghost]]"
+    assert rewrite_links(inline, [], allowed=[]) == ("여는 [[ 와 `a ]] b` 그리고 Ghost", [])
+    assert link_pairs(body, []) == set()
+
+
+def test_one_letter_latin_title_needs_its_own_word() -> None:
+    from src.compiler.titles import label_names_title
+
+    assert label_names_title("C", "C 언어", "") and label_names_title("C", "C의", "")
+    assert label_names_title("C", "언어 C", "") and label_names_title("R", "R은", "")
+    for title, label in [("C", "C-3PO"), ("C", "Cs"), ("A", "A/B 테스트"), ("X", "X-ray"),
+                         ("a", "as"), ("I", "is"), ("e", "e-mail"), ("K", "K-팝")]:
+        assert not label_names_title(title, label, ""), (title, label)
+
+
+def test_replace_wikilinks_skips_empty_targets() -> None:
+    from src.compiler.titles import replace_wikilinks
+
+    assert replace_wikilinks("[[ ]] [[|x]] [[A|b]]", lambda t, l: f"<{t}:{l}>") == "[[ ]] [[|x]] <A:b>"

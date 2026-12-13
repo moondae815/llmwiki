@@ -42,23 +42,30 @@ def get_db(request: Request):
         finally:
             new_db.close()
 
-# 위키링크 자리에 잠시 넣어 두는 표시(사용자 영역 글자). 마크다운 변환이 끝난 뒤 링크 HTML로 바꾼다.
-_TOKEN_OPEN, _TOKEN_CLOSE = "\ue000", "\ue001"
-_TOKEN = re.compile(f"{_TOKEN_OPEN}(\\d+){_TOKEN_CLOSE}")
+# 위키링크의 앞뒤에 잠시 넣어 두는 표시(사용자 영역 글자). 마크다운 변환이 끝난 뒤 `<a>` 태그로 바꾼다.
+_TOKEN_OPEN, _TOKEN_END, _TOKEN_CLOSE = "\ue000", "\ue001", "\ue002"
+_TOKEN = re.compile(f"{_TOKEN_OPEN}(\\d+){_TOKEN_END}|{_TOKEN_CLOSE}")
+_TAG = re.compile(r"(<[^>]*>)")
 
 
-def _link_html(target: str, label: str) -> str:
-    """위키링크 하나를 문서를 여는 `<a>` 태그로 만든다(대상과 표시 글자는 이스케이프한다)."""
-    script_target = target.replace("\\", "\\\\").replace("'", "\\'")
-    href = "javascript:loadDocument('" + html.escape(script_target, quote=True) + "')"
-    return f'<a href="{href}">{html.escape(label, quote=False)}</a>'
+def _link_open(target: str) -> str:
+    """문서를 여는 `<a>` 여는 태그를 만든다.
+
+    대상은 자바스크립트 문자열, `javascript:` 주소(브라우저가 `%XX`를 풀어 읽는다), HTML 속성의 순서로
+    이스케이프한다.
+    """
+    script_target = target.replace("\\", "\\\\").replace("'", "\\'").replace("\r", " ").replace("\n", " ")
+    href = "javascript:loadDocument('" + html.escape(script_target.replace("%", "%25"), quote=True) + "')"
+    return f'<a href="{href}">'
 
 
 def render_body(body: str) -> str:
     """위키 문서 본문을 HTML로 바꾼다.
 
     링크는 컴파일러와 같은 기준으로 인식한다: 코드 블록·인라인 코드 안의 `[[...]]`와 끼워 넣기
-    (`![[...]]`)는 링크로 그리지 않는다. 울타리 코드 블록은 `<pre><code>`로 그린다.
+    (`![[...]]`)는 링크로 그리지 않는다. 울타리 코드 블록은 `<pre><code>`로 그린다. 표시 글자는 HTML을
+    이스케이프한 뒤 마크다운(굵게 등)으로 그린다. 마크다운 링크의 주소 자리처럼 태그 안에 들어간
+    위키링크는 링크로 만들지 않고 대상 글자만 남긴다.
 
     Args:
         body: 마크다운 본문.
@@ -66,15 +73,23 @@ def render_body(body: str) -> str:
     Returns:
         본문 HTML.
     """
-    links: list[str] = []
+    targets: list[str] = []
 
     def _hold(target: str, label: str) -> str:
-        links.append(_link_html(target, label))
-        return f"{_TOKEN_OPEN}{len(links) - 1}{_TOKEN_CLOSE}"
+        targets.append(target)
+        return f"{_TOKEN_OPEN}{len(targets) - 1}{_TOKEN_END}{html.escape(label, quote=False)}{_TOKEN_CLOSE}"
 
-    text = replace_wikilinks(body.replace(_TOKEN_OPEN, "").replace(_TOKEN_CLOSE, ""), _hold)
-    rendered = markdown.markdown(text, extensions=["fenced_code"])
-    return _TOKEN.sub(lambda m: links[int(m.group(1))], rendered)
+    text = body.replace(_TOKEN_OPEN, "").replace(_TOKEN_END, "").replace(_TOKEN_CLOSE, "")
+    rendered = markdown.markdown(replace_wikilinks(text, _hold), extensions=["fenced_code"])
+    parts = _TAG.split(rendered)
+    for index, part in enumerate(parts):
+        if index % 2:   # 태그 안: 속성값에 태그를 넣으면 HTML이 깨진다.
+            parts[index] = _TOKEN.sub("", part)
+        else:
+            parts[index] = _TOKEN.sub(
+                lambda m: "</a>" if m.group(1) is None else _link_open(targets[int(m.group(1))]), part
+            )
+    return "".join(parts)
 
 def parse_conflict(val) -> int:
     if val is None:
