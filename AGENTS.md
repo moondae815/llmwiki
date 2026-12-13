@@ -28,6 +28,10 @@
   ```bash
   python run_viewer.py
   ```
+- **문서 사이의 모순 점검 (컴파일된 위키 문서 쌍을 LLM으로 비교)**:
+  ```bash
+  python check.py
+  ```
 - **테스트 전체 실행**:
   ```bash
   pytest -v

@@ -74,6 +74,13 @@ python compile.py --raw-dir trial\airgap\raw --wiki-dir trial\airgap\wiki --db-p
 | 4 | 3번 원본 파일의 이름을 `03-renamed.md`로 바꾸고 실행 | 3번 원본의 문서가 그대로 있고, 다른 문서에서 그 문서로 가는 링크도 그대로 |
 | 5 | `03-renamed.md`를 지우고 실행 | 그 문서가 삭제됨. 다른 문서(손대지 않은 것)에 있던 링크는 글자만 남음 |
 | 6 | 3단계에서 `중요`를 넣은 문서에 기여한 원본을 모두 지우고 `--allow-delete-all`을 붙여 실행(남은 원본이 없을 때만 필요) | 파일은 남고 본문에 `중요`가 있음. 머리말의 요약·원본 목록은 사라짐. "추적하지 않습니다" 경고 |
+| 7 | 문서가 둘 이상 남아 있을 때 문서 사이의 모순 점검(아래)을 실행 | `완료:` 줄에 비교·실패 쌍 수, 통계 줄, 찾은 모순 목록 |
+
+7단계의 점검 명령("실행"과 달리 LLM 호출 수가 쌍 수만큼이다):
+
+```powershell
+python check.py --wiki-dir trial\airgap\wiki --db-path trial\airgap\db\wiki.db --config config\settings.yaml
+```
 
 뷰어로 결과를 볼 때:
 
@@ -81,10 +88,13 @@ python compile.py --raw-dir trial\airgap\raw --wiki-dir trial\airgap\wiki --db-p
 python run_viewer.py --port 8010 --wiki-dir trial\airgap\wiki --db-path trial\airgap\db\wiki.db
 ```
 
+7단계 뒤에는 모순이 있는 문서를 열어, 기존 모순 배너 아래에 "다른 문서와 내용이 어긋납니다" 배너가 상대 문서 링크와 두 문장, 이유와 함께 보이는지 확인한다.
+
 ## 5. 기록할 것
 
 - 단계마다의 통계 줄: `LLM 호출 N회(시도 M회): 재시도 끝에 성공 …, 끝내 실패 …`와 `거부·오류 이유: …`
 - 단계마다 걸린 시간(대략)
+- 7단계: 걸린 시간, `완료:` 줄의 비교한 쌍 수와 실패한 쌍 수, 통계 줄의 `인용이 문서에 없음` 횟수, 찾은 모순 가운데 맞는 것과 틀린 것의 수
 - 오류 메시지가 있으면 그대로
 - 결과 문서에서 원본과 글자가 달라진 곳이 있는지(예: 오픈라우터 시험에서는 "잰다"가 "잤다"로 바뀐 일이 있었다)
 - `trial\airgap\wiki\` 폴더와 `trial\airgap\db\wiki.db`를 그대로 보관하면 나중에 자세히 볼 수 있다
