@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 import markdown
 
+from src.compiler.crosscheck import valid_conflicts
 from src.compiler.titles import replace_wikilinks
 from src.compiler.wiki_files import WikiFile, WikiFileError, read_wiki_file
 
@@ -161,6 +162,9 @@ async def get_document(title: str, request: Request, db=Depends(get_db)) -> dict
     Returns:
         문서 정보. has_conflict가 0이면 conflict_reason은 None이고,
         아니면 파일 프론트매터 값, 없으면 DB 값이다.
+        cross_conflicts는 지금 유효한 다른 문서와의 모순 목록
+        (other_title, quote_here, quote_there, reason)이며 상대 제목순,
+        같은 상대 안에서는 저장 순서다. wiki_dir가 없으면 빈 목록이다.
     """
     wiki_dir = getattr(request.app.state, "wiki_dir", _wiki_dir)
     cursor = db.conn.cursor()
@@ -190,7 +194,19 @@ async def get_document(title: str, request: Request, db=Depends(get_db)) -> dict
         conflict_reason = str(file_reason) if file_reason else (doc["conflict_reason"] or None)
         
     backlinks = db.get_backlinks(doc["id"])
-    
+
+    cross_conflicts: list[dict[str, str]] = []
+    if wiki_dir:
+        for c in valid_conflicts(db, wiki_dir, doc["id"]):
+            here_is_a = c.title_a == doc["title"]
+            cross_conflicts.append({
+                "other_title": c.title_b if here_is_a else c.title_a,
+                "quote_here": c.quote_a if here_is_a else c.quote_b,
+                "quote_there": c.quote_b if here_is_a else c.quote_a,
+                "reason": c.reason,
+            })
+        cross_conflicts.sort(key=lambda item: item["other_title"])
+
     return {
         "id": doc["id"],
         "title": doc["title"],
@@ -200,7 +216,8 @@ async def get_document(title: str, request: Request, db=Depends(get_db)) -> dict
         "has_conflict": has_conflict,
         "conflict_reason": conflict_reason,
         "html_content": html_content,
-        "backlinks": backlinks
+        "backlinks": backlinks,
+        "cross_conflicts": cross_conflicts,
     }
 
 @app.get("/api/graph")

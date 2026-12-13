@@ -163,3 +163,119 @@ def test_render_body_escapes_targets_for_script_url_and_html() -> None:
     assert "loadDocument('%2527);alert(1);//')" in percent
     assert "loadDocument" not in render_body("[[ ]] 와 [[|x]]")
     assert "loadDocument('a b')" in render_body("[[a\nb]]")
+
+
+# ---- 다른 문서와의 모순(cross_conflicts) ----
+
+def _add_page(db, wiki_dir, title, body, content=None):
+    """문서 행과 파일을 만들고 (id, 본문 지문)을 돌려준다."""
+    from src.compiler.wiki_files import body_fingerprint, read_wiki_file
+    doc_id = db.upsert_document(title, f"{title}.md", content if content is not None else body, 0)
+    path = os.path.join(wiki_dir, f"{title}.md")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"---\ntitle: {title}\n---\n{body}")
+    return doc_id, body_fingerprint(read_wiki_file(path).body)
+
+
+def _save_pair(db, first, second, findings):
+    """(id, 지문) 두 쌍을 id 순서에 맞춰 cross_checks에 저장한다."""
+    (a_id, a_hash), (b_id, b_hash) = sorted([first, second])
+    db.save_cross_check(a_id, b_id, a_hash, b_hash, findings)
+
+
+def _finding(qa="인용a", qb="인용b", reason="r"):
+    return {"quote_a": qa, "quote_b": qb, "reason": reason}
+
+
+def test_document_lists_cross_conflicts_on_both_sides(setup_api_env):
+    client, wiki_dir, db = setup_api_env
+    a = _add_page(db, wiki_dir, "A", "A 본문 인용a 입니다")
+    b = _add_page(db, wiki_dir, "B", "B 본문 인용b 입니다")
+    _save_pair(db, a, b, [_finding()])
+    assert client.get("/api/documents/A").json()["cross_conflicts"] == [
+        {"other_title": "B", "quote_here": "인용a", "quote_there": "인용b", "reason": "r"}]
+    assert client.get("/api/documents/B").json()["cross_conflicts"] == [
+        {"other_title": "A", "quote_here": "인용b", "quote_there": "인용a", "reason": "r"}]
+
+
+def test_cross_conflicts_sorted_by_other_title_not_by_id(setup_api_env):
+    client, wiki_dir, db = setup_api_env
+    bee = _add_page(db, wiki_dir, "Bee", "Bee 본문")      # 가장 작은 id
+    opened = _add_page(db, wiki_dir, "Open", "Open 본문")
+    ant = _add_page(db, wiki_dir, "Ant", "Ant 본문")      # 가장 큰 id
+    _save_pair(db, bee, opened, [_finding("b1", "o1", "r1"), _finding("b2", "o2", "r2")])
+    _save_pair(db, opened, ant, [_finding("o3", "a3", "r3")])
+    items = client.get("/api/documents/Open").json()["cross_conflicts"]
+    assert [i["other_title"] for i in items] == ["Ant", "Bee", "Bee"]
+    assert [i["reason"] for i in items] == ["r3", "r1", "r2"]
+    assert items[0]["quote_here"] == "o3" and items[0]["quote_there"] == "a3"
+    assert items[1]["quote_here"] == "o1" and items[1]["quote_there"] == "b1"
+
+
+def test_cross_conflicts_disappear_when_either_body_changes(setup_api_env):
+    client, wiki_dir, db = setup_api_env
+    a = _add_page(db, wiki_dir, "A", "A 본문")
+    b = _add_page(db, wiki_dir, "B", "B 본문")
+    _save_pair(db, a, b, [_finding()])
+    with open(os.path.join(wiki_dir, "B.md"), "w", encoding="utf-8") as f:
+        f.write("---\ntitle: B\n---\nB 본문을 고쳤다")
+    assert client.get("/api/documents/A").json()["cross_conflicts"] == []
+    assert client.get("/api/documents/B").json()["cross_conflicts"] == []
+
+
+def test_cross_conflicts_survive_a_frontmatter_only_change(setup_api_env):
+    client, wiki_dir, db = setup_api_env
+    a = _add_page(db, wiki_dir, "A", "A 본문")
+    b = _add_page(db, wiki_dir, "B", "B 본문")
+    _save_pair(db, a, b, [_finding()])
+    with open(os.path.join(wiki_dir, "B.md"), "w", encoding="utf-8") as f:
+        f.write("---\ntitle: B\ntags: [x]\nconflict: 0\n---\nB 본문")
+    assert len(client.get("/api/documents/A").json()["cross_conflicts"]) == 1
+
+
+def test_cross_conflicts_use_the_disk_body_not_the_db_content(setup_api_env):
+    client, wiki_dir, db = setup_api_env
+    a = _add_page(db, wiki_dir, "A", "A 디스크 본문", content="DB에는 다른 내용 A")
+    b = _add_page(db, wiki_dir, "B", "B 디스크 본문", content="DB에는 다른 내용 B")
+    _save_pair(db, a, b, [_finding()])
+    assert len(client.get("/api/documents/A").json()["cross_conflicts"]) == 1
+
+
+def test_cross_conflicts_skip_a_row_whose_other_file_is_missing(setup_api_env):
+    client, wiki_dir, db = setup_api_env
+    a = _add_page(db, wiki_dir, "A", "A 본문")
+    b = _add_page(db, wiki_dir, "B", "B 본문")
+    _save_pair(db, a, b, [_finding()])
+    os.remove(os.path.join(wiki_dir, "B.md"))
+    assert client.get("/api/documents/A").json()["cross_conflicts"] == []
+
+
+def test_document_without_checks_has_an_empty_list(setup_api_env):
+    client, _, _ = setup_api_env
+    assert client.get("/api/documents/Python").json()["cross_conflicts"] == []
+
+
+def test_cross_conflicts_empty_when_wiki_dir_is_not_set(setup_api_env):
+    client, wiki_dir, db = setup_api_env
+    a = _add_page(db, wiki_dir, "A", "A 본문")
+    b = _add_page(db, wiki_dir, "B", "B 본문")
+    _save_pair(db, a, b, [_finding()])
+    saved = app.state.wiki_dir
+    import src.viewer.main as viewer_main
+    old = viewer_main._wiki_dir
+    app.state.wiki_dir = None
+    viewer_main._wiki_dir = None
+    try:
+        assert client.get("/api/documents/A").json()["cross_conflicts"] == []
+    finally:
+        app.state.wiki_dir = saved
+        viewer_main._wiki_dir = old
+
+
+def test_cross_conflict_text_is_returned_verbatim(setup_api_env):
+    client, wiki_dir, db = setup_api_env
+    a = _add_page(db, wiki_dir, "A", "A 본문")
+    b = _add_page(db, wiki_dir, "B", "B 본문")
+    reason = '<script>alert(1)</script> "x"'
+    _save_pair(db, a, b, [_finding(reason=reason)])
+    assert client.get("/api/documents/A").json()["cross_conflicts"][0]["reason"] == reason

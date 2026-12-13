@@ -207,6 +207,32 @@
             flex-shrink: 0;
         }
 
+        .cross-conflict-list {
+            list-style: none;
+            margin-top: 6px;
+        }
+
+        .cross-conflict-list li {
+            margin-bottom: 10px;
+            font-size: 0.85rem;
+        }
+
+        .cross-conflict-list .cross-conflict-title {
+            background: none;
+            border: none;
+            padding: 0;
+            color: inherit;
+            font: inherit;
+            font-weight: 600;
+            text-decoration: underline;
+            cursor: pointer;
+        }
+
+        .cross-conflict-list .cross-conflict-line {
+            display: block;
+            opacity: 0.85;
+        }
+
         .conflict-text h4 {
             font-weight: 600;
             font-size: 0.95rem;
@@ -511,6 +537,15 @@
                 </div>
             </div>
 
+            <!-- Cross-document Contradiction Banner -->
+            <div id="cross-conflict-banner" class="conflict-banner hidden">
+                <div class="conflict-icon">⚠️</div>
+                <div class="conflict-text">
+                    <h4>다른 문서와 내용이 어긋납니다</h4>
+                    <ul id="cross-conflict-list" class="cross-conflict-list"></ul>
+                </div>
+            </div>
+
             <article class="doc-header">
                 <div class="doc-meta">
                     <div class="doc-meta-item">
@@ -692,6 +727,8 @@
                 
                 // Render backlinks
                 renderBacklinks(doc.backlinks);
+
+                renderCrossConflicts(doc.cross_conflicts || []);
                 
                 // Update graph highlight
                 updateGraphHighlight();
@@ -701,7 +738,40 @@
                 document.getElementById('doc-title').textContent = "오류 발생";
                 document.getElementById('doc-content').innerHTML = `<p style="color: var(--danger); text-align: center;">문서 <strong>${title}</strong>를 로드하는 중 오류가 발생했거나 해당 문서가 없습니다.</p>`;
                 document.getElementById('conflict-banner').classList.add('hidden');
+                document.getElementById('cross-conflict-banner').classList.add('hidden');
             }
+        }
+
+        // Render contradictions with other documents (text only, never HTML)
+        function renderCrossConflicts(items) {
+            const banner = document.getElementById('cross-conflict-banner');
+            const list = document.getElementById('cross-conflict-list');
+            list.replaceChildren();
+            if (!items || items.length === 0) {
+                banner.classList.add('hidden');
+                return;
+            }
+            items.forEach(item => {
+                const li = document.createElement('li');
+                const link = document.createElement('button');
+                link.type = 'button';
+                link.className = 'cross-conflict-title';
+                link.textContent = item.other_title;
+                link.addEventListener('click', () => loadDocument(item.other_title));
+                li.appendChild(link);
+                [
+                    `이 문서: "${item.quote_here}"`,
+                    `그 문서: "${item.quote_there}"`,
+                    item.reason
+                ].forEach(text => {
+                    const line = document.createElement('span');
+                    line.className = 'cross-conflict-line';
+                    line.textContent = text;
+                    li.appendChild(line);
+                });
+                list.appendChild(li);
+            });
+            banner.classList.remove('hidden');
         }
 
         // Render Backlinks

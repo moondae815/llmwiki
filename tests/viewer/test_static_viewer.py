@@ -26,3 +26,13 @@ def test_viewer_references_no_external_urls():
     html = TestClient(app).get("/").text
     assert re.search(r"""(?:src|href)\s*=\s*["']?\s*https?://""", html, re.IGNORECASE) is None
     assert re.search(r"""@import\s+url\(\s*["']?\s*http""", html, re.IGNORECASE) is None
+
+
+def test_cross_conflict_banner_is_in_the_page_and_filled_as_text():
+    html = TestClient(app).get("/").text
+    assert 'id="cross-conflict-banner"' in html and 'id="cross-conflict-list"' in html
+    assert "다른 문서와 내용이 어긋납니다" in html
+    body = html[html.index("function renderCrossConflicts"):]
+    body = body[:body.index("\n        }\n")]
+    assert "textContent" in body and "innerHTML" not in body
+    assert "renderCrossConflicts(doc.cross_conflicts" in html
