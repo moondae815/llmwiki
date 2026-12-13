@@ -43,10 +43,11 @@ APPEND_MIN_LENGTH_RATIO = 0.5
 SHARED_MIN_LENGTH_RATIO = 0.3
 MIN_LEFTOVER_CHARS = 10  # 걷어낼 문장이 남았는지 검사할 때, 이보다 짧은 문장은 우연히 겹칠 수 있어 건너뛴다.
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
-NEAR_COPY_MAX_CHARS = 3  # 기여분의 문장에서 이 글자 수 이하의 한글이 한 군데 빠지거나 붙은 문장까지 '조금 고쳐 쓴 것'으로 본다.
 NEAR_COPY_MIN_CHARS = 8  # 이보다 짧은 문장은 완전히 같아야 한다.
-_NEAR_COPY_DIFF = re.compile(r"[가-힣]+")  # 빠지거나 붙어도 되는 글자(숫자·영문·기호가 달라지면 다른 글로 본다).
-_NEGATION_CHARS = frozenset("안못않")  # 뜻을 뒤집는 글자가 빠지거나 붙으면 다른 글로 본다.
+# 낱말 끝에서 하나가 빠지거나 붙어도 '조금 고쳐 쓴 것'으로 보는 조사. 뜻을 좁히거나 뒤집는 말(만, 안, 못 등)은 넣지 않는다.
+_PARTICLE_AT_WORD_END = re.compile(
+    r"^(.+?)(으로|에서|은|는|이|가|을|를|의|에|도|로|와|과)([.,!?:;)\]\"'*`]*)$"
+)
 MIN_KEY_CHARS = 5  # 공백과 표·강조 기호를 뗀 뒤 이보다 짧은 문장도 비교하지 않는다.
 ADD_MAX_MISSING_RATIO = 0.2  # 새로 반영할 내용의 문장 가운데 병합 결과에서 빠져도 되는 최대 비율.
 ADD_MIN_SENTENCES_FOR_SLACK = 3  # 문장이 이 수 이상이면 비율과 상관없이 한 문장까지는 빠져도 된다.
@@ -588,10 +589,9 @@ class KnowledgeCompiler:
         조금이라도 고쳐 쓴 문서는 거짓이 되어 철회 병합으로 넘어간다(안전한 쪽).
 
         `near`가 참이면 '같다' 대신 '거의 같다'로 본다: `NEAR_COPY_MIN_CHARS`자 이상인 문장은 기여분의 어떤
-        문장에서 한글 `NEAR_COPY_MAX_CHARS`자 이하가 한 군데 빠지거나 붙은 것이면 통과한다(`_near_copy`).
-        모델이 조사 하나를 빼는 식으로 고쳐 쓴 문장을 받아들이기 위한 것으로, 모델이 '남는 내용이 없다'고
-        답한 뒤에만 쓴다(명세 5.4절). 글자가 바뀌었거나(숫자·낱말 교체), 숫자·영문·기호가 달라졌거나,
-        원본 문장 앞뒤에 말을 붙인 줄은 다른 글로 본다.
+        문장과 낱말 하나의 끝에 붙은 조사 하나(`_PARTICLE_AT_WORD_END`)만 다르면 통과한다. 모델이 조사
+        하나를 빼거나 붙여 고쳐 쓴 문장을 받아들이기 위한 것으로, 모델이 '남는 내용이 없다'고 답한 뒤에만
+        쓴다(명세 5.4절). 그 밖의 차이(낱말을 넣거나 빼거나 바꿈, 숫자·기호, 앞뒤에 붙인 말)는 다른 글로 본다.
 
         Args:
             body: 문서 본문.
@@ -604,25 +604,22 @@ class KnowledgeCompiler:
         """
         known_text: set[str] = set()
         known_symbols: set[str] = set()
+        reduced: set[str] = set()  # 기여분의 문장에서 조사 하나를 뺀 모양들.
         for line in retract.split("\n"):
             symbols, whole, sentences = KnowledgeCompiler._line_keys(line)
             known_symbols.add(symbols)
-            known_text.update([whole, *sentences])
+            known_text.update([whole, *(key for key, _ in sentences)])
+            if near:
+                for _, text in sentences:
+                    reduced.update(KnowledgeCompiler._without_one_particle(text))
 
-        by_length: dict[int, list[str]] = {}
-        if near:
-            for other in known_text:
-                by_length.setdefault(len(other), []).append(other)
-
-        def known(key: str) -> bool:
+        def known(key: str, text: str) -> bool:
             if key in known_text:
                 return True
             if not near or len(key) < NEAR_COPY_MIN_CHARS:
                 return False
-            return any(
-                KnowledgeCompiler._near_copy(key, other)
-                for delta in range(-NEAR_COPY_MAX_CHARS, NEAR_COPY_MAX_CHARS + 1) if delta
-                for other in by_length.get(len(key) + delta, ())
+            return key in reduced or any(
+                variant in known_text for variant in KnowledgeCompiler._without_one_particle(text)
             )
 
         title_seen = False
@@ -639,50 +636,46 @@ class KnowledgeCompiler:
             if symbols:
                 if symbols not in known_symbols:
                     return False
-            elif not known(whole) and not all(known(s) for s in sentences):
+            elif whole not in known_text and not all(known(k, s) for k, s in sentences):
                 return False
         return True
 
     @staticmethod
-    def _near_copy(key: str, other: str) -> bool:
-        """한 문장이 다른 문장에서 한글 몇 글자가 한 군데 빠지거나 붙은 것인지 확인한다.
+    def _without_one_particle(sentence: str) -> set[str]:
+        """한 문장에서 낱말 끝의 조사 하나를 뺀 모양들을 열쇠로 돌려준다.
 
         Args:
-            key: 본문 문장의 열쇠.
-            other: 기여분 문장의 열쇠(길이가 `key`와 달라야 한다).
+            sentence: 본문 또는 기여분의 한 문장.
 
         Returns:
-            공통 앞부분과 공통 뒷부분을 떼면 한쪽은 비고 다른 쪽은 `NEAR_COPY_MAX_CHARS`자 이하의 한글만
-            남으며, 그 글자에 뜻을 뒤집는 글자(안·못·않)가 없으면 True.
+            조사로 끝나는 낱말마다 그 조사 하나만 뺀 문장의 열쇠. 조사를 떼면 낱말이 남지 않는 경우는 뺀다.
         """
-        short, long_ = sorted((key, other), key=len)
-        prefix = len(os.path.commonprefix([short, long_]))
-        rest_short, rest_long = short[prefix:], long_[prefix:]
-        if rest_short and not rest_long.endswith(rest_short):
-            return False
-        extra = rest_long[: len(rest_long) - len(rest_short)]
-        return (
-            0 < len(extra) <= NEAR_COPY_MAX_CHARS
-            and _NEAR_COPY_DIFF.fullmatch(extra) is not None
-            and not _NEGATION_CHARS & set(extra)
-        )
+        words = _plain(sentence).split()
+        variants: set[str] = set()
+        for index, word in enumerate(words):
+            match = _PARTICLE_AT_WORD_END.match(word)
+            if match is None or not _key(match.group(1)):
+                continue
+            shorter = [*words[:index], match.group(1) + match.group(3), *words[index + 1:]]
+            variants.add(_key(" ".join(shorter)))
+        return variants
 
     @staticmethod
-    def _line_keys(line: str) -> tuple[str, str, list[str]]:
+    def _line_keys(line: str) -> tuple[str, str, list[tuple[str, str]]]:
         """한 줄을 `_only_source_text`가 비교할 열쇠로 바꾼다.
 
         Args:
             line: 본문 또는 기여분의 한 줄.
 
         Returns:
-            (기호만 있는 줄이면 공백을 뺀 줄 그대로이고 아니면 빈 문자열, 줄 전체의 열쇠, 문장별 열쇠 목록).
+            (기호만 있는 줄이면 공백을 뺀 줄 그대로이고 아니면 빈 문자열, 줄 전체의 열쇠, 문장별 (열쇠, 문장) 목록).
             소제목 표시(`#`)와 목록 기호는 떼고 비교한다.
         """
         core = re.sub(r"^\s*#{1,6}\s+", "", _LIST_MARKER.sub("", line))
         whole = _key(core)
         if not re.sub(r"[-:=]", "", whole):
             return re.sub(r"\s+", "", line), "", []
-        return "", whole, [k for k in (_key(s) for s in _SENTENCE_END.split(core)) if k]
+        return "", whole, [(_key(s), s) for s in _SENTENCE_END.split(core) if _key(s)]
 
     def _is_unchanged(self, title: str, content: str, previous: str | None) -> bool:
         """이 원본이 문서에 반영할 내용이 이전 기여분과 같아 병합할 필요가 없는지 확인한다.

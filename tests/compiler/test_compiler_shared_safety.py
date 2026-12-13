@@ -654,6 +654,17 @@ NEAR_CONTRIB = (
 
 @pytest.mark.parametrize("line", [
     f"{LONG} 실제론 안 함.",                                   # 원본 문장 뒤에 붙인 말
+    f"{LONG} 틀림",
+    f"{LONG} 거짓말",
+    f"주의 {LONG}",
+    f"**틀림** {LONG}",
+    "서버는 장애가 나면 자동으로 재시작 금지한다.",
+    "서버는 장애가 나면 자동으로 재시작이 아니다.",
+    "서버는 장애가 나면 반자동으로 재시작한다.",               # 낱말 앞에 붙인 글자
+    "서버는 장애가 나면 불자동으로 재시작한다.",
+    "서버는 장애가 나면 재시작한다.",                          # 낱말을 뺌
+    "서버는 장애가 나면 가끔 자동으로 재시작한다.",
+    "서버만 장애가 나면 자동으로 재시작한다.",
     f"{LONG} ← 틀림!",
     f"{LONG[:-1]} (틀림)",
     f"TODO: {LONG}",
@@ -696,7 +707,7 @@ def test_near_mode_stays_fast_on_a_large_reworded_page():
 
     from src.compiler.core import KnowledgeCompiler
 
-    source = [f"{i}번째 항목은 원본 폴더에 사람이 넣는 자료를 모두 담아 두는 곳이라고 설명한다." for i in range(1000)]
+    source = [f"원본 폴더에 사람이 넣는 자료를 모두 담아 두는 곳이라고 설명하는 항목 가운데 {i}번째이다." for i in range(3000)]
     body = "\n".join(["# X", *(s.replace("자료를", "자료") for s in source)])
     started = time.perf_counter()
     assert KnowledgeCompiler._only_source_text(body, "\n".join(source), near=True)
@@ -707,7 +718,7 @@ def test_empty_retract_keeps_a_file_where_the_user_added_a_remark_to_a_source_li
     ws.write("a.txt", "a")
     assert ws.compiler(FakeLLM([plan(("X", LONG)), merged(f"# X\n\n{LONG}")])).compile_source("a.txt")
     wiki_file = read_wiki_file(_path(ws, "X"))
-    write_wiki_file(_path(ws, "X"), wiki_file.frontmatter, f"# X\n\n{LONG} 실제론 안 함.")
+    write_wiki_file(_path(ws, "X"), wiki_file.frontmatter, f"# X\n\n{LONG} 틀림")
     before = _bytes(_path(ws, "X"))
     os.remove(os.path.join(ws.raw_dir, "a.txt"))
     capsys.readouterr()
