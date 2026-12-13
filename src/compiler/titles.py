@@ -2,7 +2,7 @@
 import os
 import re
 import unicodedata
-from typing import Iterable
+from typing import Callable, Iterable
 
 MAX_TITLE_LENGTH = 100
 _FORBIDDEN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
@@ -146,8 +146,67 @@ def normalize_headings(title: str, body: str) -> str:
     return "\n".join([heading_line, *kept])
 
 
+def _name_key(text: str) -> str:
+    """이름 비교용으로 공백과 밑줄을 없애고 소문자로 바꾼다."""
+    return re.sub(r"[\s_]+", "", unicodedata.normalize("NFC", text)).lower()
+
+
+def label_names_title(title: str, label: str, target_body: str) -> bool:
+    """링크의 표시 글자가 대상 문서를 이름으로 가리키는지 판단한다.
+
+    다음 가운데 하나면 참이다: 표시 글자와 제목이 같거나 한쪽이 다른 쪽에 들어 있다
+    (공백·밑줄·대소문자 무시, 표시 글자는 두 글자 이상), 또는 대상 문서 본문에서 제목 바로 뒤
+    괄호 안에 쉼표로 나열된 별칭 가운데 하나다(예: '검색 증강 생성(RAG, …)'의 'RAG').
+
+    Args:
+        title: 대상 문서의 정식 제목.
+        label: 링크의 표시 글자(없으면 대상 글자).
+        target_body: 대상 문서의 본문(없으면 빈 문자열).
+
+    Returns:
+        표시 글자가 대상 문서의 이름으로 볼 수 있으면 True.
+    """
+    name, shown = _name_key(title), _name_key(label)
+    if name and shown == name:
+        return True
+    if len(shown) < 2 or not name:
+        return False
+    if shown in name or name in shown:
+        return True
+    pattern = re.compile(r"[\s_]*".join(re.escape(ch) for ch in name) + r"\s*[(（]([^)）]*)[)）]", re.IGNORECASE)
+    for match in pattern.finditer(unicodedata.normalize("NFC", target_body)):
+        if shown in {_name_key(alias) for alias in re.split(r"[,，;、/]", match.group(1))}:
+            return True
+    return False
+
+
+def link_pairs(body: str, existing_titles: Iterable[str]) -> set[tuple[str, str]]:
+    """본문에 있는 위키링크를 (정식 제목, 표시 글자) 쌍으로 모은다.
+
+    Args:
+        body: 마크다운 본문.
+        existing_titles: 이미 존재하는 정식 제목들.
+
+    Returns:
+        (정식 제목, 표시 글자) 쌍의 집합. 표시 글자가 없는 링크는 대상 글자를 쓴다.
+        정규화에 실패한 대상은 뺀다.
+    """
+    titles = list(existing_titles)
+    pairs: set[tuple[str, str]] = set()
+    for match in _LINK_PATTERN.finditer(body):
+        target, sep, label = match.group(1).partition("|")
+        try:
+            pairs.add((resolve_title(target, titles), label if sep else target))
+        except InvalidTitleError:
+            continue
+    return pairs
+
+
 def rewrite_links(
-    body: str, existing_titles: Iterable[str], allowed: Iterable[str] | None = None
+    body: str,
+    existing_titles: Iterable[str],
+    allowed: Iterable[str] | None = None,
+    keep: Callable[[str, str], bool] | None = None,
 ) -> tuple[str, list[str]]:
     """본문의 위키링크 대상을 정식 제목으로 맞추고 대상 목록을 수집한다.
 
@@ -156,6 +215,8 @@ def rewrite_links(
         existing_titles: 이미 존재하는 정식 제목들.
         allowed: 링크를 허용할 정식 제목들. 주어지면 여기에 없는 대상의 링크는 풀어서
             표시 글자(없으면 대상 글자)만 남기고 목록에도 넣지 않는다. None이면 모두 허용한다.
+        keep: (정식 제목, 표시 글자)를 받아 링크를 남길지 답하는 함수. 거짓이면 그 링크도
+            같은 방식으로 푼다. None이면 모두 남긴다.
 
     Returns:
         (고친 본문, 정식 제목 목록 - 등장 순서, 중복 제거). 정규화에 실패한
@@ -174,6 +235,8 @@ def rewrite_links(
         except InvalidTitleError:
             return match.group(0)
         if allowed_set is not None and canonical not in allowed_set:
+            return label if sep else target
+        if keep is not None and not keep(canonical, label if sep else target):
             return label if sep else target
         if canonical not in targets:
             targets.append(canonical)

@@ -101,3 +101,32 @@ def test_normalize_headings_is_idempotent():
     once = normalize_headings("청크_크기", "# 청크 크기\n\n작게\n\n## 청크 크기\n\n크게")
     assert once == "# 청크 크기\n\n작게\n\n크게"
     assert normalize_headings("청크_크기", once) == once
+
+
+# ---- 링크 표현이 대상 문서의 이름과 이어지는지 ----
+
+def test_label_names_title_accepts_title_substring_and_declared_alias() -> None:
+    from src.compiler.titles import label_names_title
+
+    rag_body = "# 검색 증강 생성\n\n검색 증강 생성(RAG, Retrieval-Augmented Generation)은 방식이다."
+    assert label_names_title("임베딩", "임베딩", "")
+    assert label_names_title("벡터_데이터베이스", "벡터 데이터베이스", "")
+    assert label_names_title("청크_크기", "청크", "")                 # 표현이 제목에 들어 있다
+    assert label_names_title("청킹", "청킹 방식", "")                 # 제목이 표현에 들어 있다
+    assert label_names_title("검색_증강_생성", "RAG", rag_body)        # 제목 뒤 괄호의 별칭
+    assert label_names_title("검색_증강_생성", "rag", rag_body)
+    assert not label_names_title("검색_증강_생성", "RAG", "")          # 근거가 없으면 거부
+    assert not label_names_title("LLM_위키_패턴", "언어 모델", "# LLM 위키 패턴\n\n언어 모델이 읽는다.")
+    assert not label_names_title("청크_크기", "크", "")                # 한 글자는 우연으로 본다
+    assert not label_names_title("청킹", "청크", "")
+
+
+def test_rewrite_links_unlinks_what_keep_rejects() -> None:
+    from src.compiler.titles import rewrite_links
+
+    body, targets = rewrite_links(
+        "[[B|언어 모델]]과 [[B]]와 [[C|별칭]]", ["B", "C"],
+        keep=lambda title, label: not (title == "B" and label == "언어 모델"),
+    )
+    assert body == "언어 모델과 [[B]]와 [[C|별칭]]"
+    assert targets == ["B", "C"]

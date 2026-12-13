@@ -20,7 +20,14 @@ from src.compiler.prompts import (
     build_merge_prompt,
     build_plan_prompt,
 )
-from src.compiler.titles import normalize_headings, resolve_title, rewrite_links, wiki_path
+from src.compiler.titles import (
+    label_names_title,
+    link_pairs,
+    normalize_headings,
+    resolve_title,
+    rewrite_links,
+    wiki_path,
+)
 from src.compiler.wiki_files import (
     WikiFile,
     WikiFileError,
@@ -845,11 +852,27 @@ class KnowledgeCompiler:
         all_titles += [t for t in own_titles if t not in all_titles]
         # 링크는 이미 있는 제목(이번에 쓰는 문서 포함)과, 병합 전 본문에 이미 있던 대상(사용자가 직접
         # 써 둔 링크 등)으로만 허용한다. 모델이 지어낸 대상은 링크를 풀어 미작성 문서가 쌓이지 않게 한다.
+        # 모델이 새로 건 링크는 표시 글자가 대상 문서를 이름으로 가리킬 때만 남긴다(제목과 같거나 포함
+        # 관계이거나, 대상 본문에서 제목 뒤 괄호에 적힌 별칭). 병합 전 본문에 있던 링크는 그대로 둔다.
+        new_bodies = {m.task.title: m.result.body for m in merged}
+        target_bodies: dict[str, str] = {}
+
+        def target_body(title: str) -> str:
+            if title not in target_bodies:
+                row = self.db.get_document(title)
+                target_bodies[title] = new_bodies.get(title) or (row["content"] if row else "") or ""
+            return target_bodies[title]
+
         bodies: dict[str, tuple[str, list[str]]] = {}
         for m in merged:
-            already = rewrite_links(m.task.current_body or "", all_titles)[1]
+            before = m.task.current_body or ""
+            already = rewrite_links(before, all_titles)[1]
+            had = link_pairs(before, all_titles)
             bodies[m.task.title] = rewrite_links(
-                m.result.body.strip(), all_titles, allowed={*all_titles, *already}
+                m.result.body.strip(), all_titles, allowed={*all_titles, *already},
+                keep=lambda title, label, had=had: (
+                    (title, label) in had or label_names_title(title, label, target_body(title))
+                ),
             )
         now = int(time.time())
 

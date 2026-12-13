@@ -106,7 +106,7 @@ def test_model_invented_link_target_is_unlinked_and_creates_no_placeholder(ws):
     ws.write("a.txt", "a")
     llm = FakeLLM([plan(("RAG", "r"), ("EMB", "e")),
                    merged("# RAG\n\n조각([[청_chunk_크기|청 chunk]])과 [[EMB|임베딩]]과 [[없는문서]]"),
-                   merged("# EMB\n\ne")])
+                   merged("# EMB\n\nEMB(임베딩)는 e")])   # 별칭을 밝힌 문서라 '임베딩' 링크는 남는다
     assert ws.compiler(llm).compile_source("a.txt")
     assert read_wiki_file(_path(ws, "RAG")).body == "# RAG\n\n조각(청 chunk)과 [[EMB|임베딩]]과 없는문서"
     assert sorted(i["title"] for i in ws.db.list_catalog()) == ["EMB", "RAG"]
@@ -351,3 +351,52 @@ def test_append_that_drops_the_new_content_is_rejected(ws):
     llm = FakeLLM([plan(("위키", add)), merged(f"# 위키\n\n{P1}\n\n{P2}"), merged(f"# 위키\n\n{P1}\n\n{P2}\n\n{P3}")])
     assert ws.compiler(llm).compile_source("b.txt")
     assert llm.count("wiki_merge") == 2 and P3 in read_wiki_file(_path(ws, "위키")).body
+
+
+# ---- 8. 표현이 대상 문서의 이름과 이어지지 않는 새 링크는 푼다 ----
+
+def _wiki_and_rag(ws: Any) -> None:
+    ws.write("w.txt", "w")
+    assert ws.compiler(FakeLLM([plan(("LLM_위키_패턴", "위키 패턴 설명 문장입니다.")),
+                                merged("# LLM 위키 패턴\n\n위키 패턴 설명 문장입니다.")])).compile_source("w.txt")
+    ws.write("r.txt", "r")
+    assert ws.compiler(FakeLLM([plan(("검색_증강_생성", "검색 증강 생성(RAG, Retrieval-Augmented Generation)은 방식이다.")),
+                                merged("# 검색 증강 생성\n\n검색 증강 생성(RAG, Retrieval-Augmented Generation)은 방식이다.")])).compile_source("r.txt")
+
+
+def test_new_link_whose_label_does_not_name_the_target_is_unlinked(ws):
+    _wiki_and_rag(ws)
+    ws.write("a.txt", "a")
+    text = "언어 모델은 RAG와 함께 쓰인다는 문장입니다."
+    linked = "[[LLM_위키_패턴|언어 모델]]은 [[검색_증강_생성|RAG]]와 함께 쓰인다는 문장입니다."
+    assert ws.compiler(FakeLLM([plan(("메모", text)), merged(f"# 메모\n\n{linked}")])).compile_source("a.txt")
+    body = read_wiki_file(_path(ws, "메모")).body
+    assert "[[LLM_위키_패턴" not in body and "언어 모델은" in body
+    assert "[[검색_증강_생성|RAG]]" in body
+    memo = ws.db.get_document("메모")["id"]
+    targets = {r["target_id"] for r in ws.db.conn.execute("SELECT target_id FROM links WHERE source_id = ?", (memo,))}
+    assert targets == {ws.db.get_document("검색_증강_생성")["id"]}
+
+
+def test_link_the_user_wrote_is_kept_even_if_its_label_does_not_name_the_target(ws):
+    _wiki_and_rag(ws)
+    ws.write("a.txt", "a")
+    assert ws.compiler(FakeLLM([plan(("메모", "메모 본문 문장입니다.")), merged("# 메모\n\n메모 본문 문장입니다.")])).compile_source("a.txt")
+    doc = read_wiki_file(_path(ws, "메모"))
+    mine = "[[LLM_위키_패턴|언어 모델]] 참고."
+    write_wiki_file(_path(ws, "메모"), doc.frontmatter, f"{doc.body}\n\n{mine}")
+    ws.write("a.txt", "a2")
+    llm = FakeLLM([plan(("메모", "메모 본문 새 문장입니다.")), merged(f"# 메모\n\n메모 본문 새 문장입니다.\n\n{mine}")])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert mine in read_wiki_file(_path(ws, "메모")).body
+
+
+def test_alias_link_to_a_page_written_in_the_same_run_is_kept(ws):
+    ws.write("a.txt", "a")
+    llm = FakeLLM([
+        plan(("검색_증강_생성", "검색 증강 생성(RAG)은 방식이라는 문장입니다."), ("청킹", "RAG에서 문서를 나누는 일이라는 문장입니다.")),
+        merged("# 검색 증강 생성\n\n검색 증강 생성(RAG)은 방식이라는 문장입니다."),
+        merged("# 청킹\n\n[[검색_증강_생성|RAG]]에서 문서를 나누는 일이라는 문장입니다."),
+    ])
+    assert ws.compiler(llm).compile_source("a.txt")
+    assert "[[검색_증강_생성|RAG]]" in read_wiki_file(_path(ws, "청킹")).body
