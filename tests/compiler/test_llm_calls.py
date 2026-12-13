@@ -40,13 +40,13 @@ def test_call_appends_rejection_reason_to_next_attempt() -> None:
 
     def check(r: _R) -> int:
         if r.value == 1:
-            raise InvalidResponse("이유", kind="분류")
+            raise InvalidResponse("고유한-거부-사유", kind="분류")
         return r.value
 
     assert _call(caller, check) == 2
     assert "이전 응답이 거부된 이유" not in llm.calls[0]["user"]
     assert "이전 응답이 거부된 이유" in llm.calls[1]["user"]
-    assert "이유" in llm.calls[1]["user"]
+    assert "고유한-거부-사유" in llm.calls[1]["user"]
     assert caller.stats.recovered == 1
     assert caller.stats.rejections == {"분류": 1}
 

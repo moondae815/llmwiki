@@ -7,9 +7,9 @@ import sys
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Protocol, TypeVar
+from typing import Any, Callable, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from src.compiler.database import WikiDatabase
 from src.compiler.llm_calls import (  # noqa: F401  (다른 모듈과 테스트가 core에서 가져가므로 다시 내보낸다)
@@ -48,8 +48,6 @@ from src.compiler.wiki_files import (
     read_wiki_file,
     write_wiki_file,
 )
-
-_InvalidResponse = InvalidResponse
 
 _InvalidResponse = InvalidResponse
 

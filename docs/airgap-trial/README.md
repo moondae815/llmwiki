@@ -76,7 +76,7 @@ python compile.py --raw-dir trial\airgap\raw --wiki-dir trial\airgap\wiki --db-p
 | 6 | 3단계에서 `중요`를 넣은 문서에 기여한 원본을 모두 지우고 `--allow-delete-all`을 붙여 실행(남은 원본이 없을 때만 필요) | 파일은 남고 본문에 `중요`가 있음. 머리말의 요약·원본 목록은 사라짐. "추적하지 않습니다" 경고 |
 | 7 | 문서가 둘 이상 남아 있을 때 문서 사이의 모순 점검(아래)을 실행 | `완료:` 줄에 비교·실패 쌍 수, 통계 줄, 찾은 모순 목록 |
 
-7단계의 점검 명령("실행"과 달리 LLM 호출 수가 쌍 수만큼이다):
+7단계의 점검 명령(비교할 문서 쌍마다 LLM을 한 번 호출한다):
 
 ```powershell
 python check.py --wiki-dir trial\airgap\wiki --db-path trial\airgap\db\wiki.db --config config\settings.yaml
