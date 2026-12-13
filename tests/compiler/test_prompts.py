@@ -2,7 +2,13 @@
 import pytest
 from pydantic import ValidationError
 
-from src.compiler.prompts import MergeResult, PlanResult, build_merge_prompt, build_plan_prompt
+from src.compiler.prompts import (
+    MergeResult,
+    PlanResult,
+    build_cross_check_prompt,
+    build_merge_prompt,
+    build_plan_prompt,
+)
 
 
 def test_plan_prompt_contains_inputs():
@@ -105,3 +111,9 @@ def test_merge_prompt_says_same_subheadings_are_merged() -> None:
     """현재 본문에 이미 있는 소제목은 되풀이하지 않고 그 아래에 내용을 넣는다는 규칙이 있다."""
     system, _ = build_merge_prompt("A", "CUR", None, "NEW", None)
     assert "같은 소제목" in system and "두 번" in system
+
+
+def test_cross_check_prompt_contains_both_documents_and_rules():
+    system, user = build_cross_check_prompt("A", "# A\n\n가", "B", "# B\n\n나")
+    assert "## 문서 A: A" in user and "## 문서 B: B" in user and "가" in user and "나" in user
+    assert "quote_a" in system and "그대로" in system and "빈" in system

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict
 
 PLAN_SCHEMA_NAME = "wiki_plan"
 MERGE_SCHEMA_NAME = "wiki_merge"
+CROSS_CHECK_SCHEMA_NAME = "wiki_cross_check"
 
 
 class PlannedDocument(BaseModel):
@@ -50,6 +51,34 @@ class MergeResult(BaseModel):
     summary: str
     conflict_detected: bool
     conflict_reason: str
+
+
+class CrossConflict(BaseModel):
+    """두 문서 사이의 모순 하나.
+
+    Attributes:
+        quote_a: 문서 A에서 그대로 옮긴 문장(또는 줄).
+        quote_b: 문서 B에서 그대로 옮긴 문장(또는 줄).
+        reason: 두 서술이 동시에 참일 수 없는 이유.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    quote_a: str
+    quote_b: str
+    reason: str
+
+
+class CrossCheckResult(BaseModel):
+    """문서 비교 단계의 응답 규격.
+
+    Attributes:
+        conflicts: 두 문서 사이의 모순 목록(없으면 빈 목록).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    conflicts: list[CrossConflict]
 
 
 def _schema_text(model: type[BaseModel]) -> str:
@@ -196,3 +225,33 @@ def build_merge_prompt(
     if add:
         parts.append(f"## 새로 반영할 내용\n{add}")
     return system, "\n\n".join(parts)
+
+
+def build_cross_check_prompt(title_a: str, body_a: str, title_b: str, body_b: str) -> tuple[str, str]:
+    """두 문서가 서로 모순되는지 묻는 비교 단계의 (system, user) 프롬프트를 만든다.
+
+    Args:
+        title_a: 문서 A(id가 작은 쪽)의 제목.
+        body_a: 문서 A의 본문(머리말 제외).
+        title_b: 문서 B의 제목.
+        body_b: 문서 B의 본문(머리말 제외).
+
+    Returns:
+        (system, user) 문자열 튜플. system 끝에 JSON 스키마를 포함한다.
+    """
+    system = (
+        "당신은 위키 검토자입니다. 두 위키 문서를 읽고 서로 모순되는 서술을 찾습니다.\n"
+        "규칙:\n"
+        "- 두 문서가 같은 대상에 대해 동시에 참일 수 없는 사실을 말할 때만 모순입니다.\n"
+        "- 다음은 모순이 아닙니다: 한쪽 문서에만 있는 정보, 자세함의 차이, 표현의 차이, "
+        "조건·버전·상황이 다르다고 문서가 밝힌 서술, 의견이나 권장 사항의 차이.\n"
+        "- `quote_a`에는 문서 A에서, `quote_b`에는 문서 B에서 모순되는 한 문장(또는 한 줄)을 "
+        "그대로 옮깁니다. 고쳐 쓰거나 줄이지 않고, 두 문서를 바꿔 넣지 않습니다.\n"
+        "- `reason`에는 두 서술이 왜 동시에 참일 수 없는지 적습니다.\n"
+        "- 모순이 없으면 `conflicts`를 빈 목록으로 응답합니다.\n"
+        "- 답(`reason`)은 한국어로 씁니다. 인용은 문서에 쓰인 언어 그대로 둡니다.\n"
+        "- 반드시 아래 JSON 스키마를 따르는 JSON 객체 하나만 출력합니다.\n\n"
+        f"JSON 스키마:\n{_schema_text(CrossCheckResult)}"
+    )
+    user = f"## 문서 A: {title_a}\n{body_a}\n\n## 문서 B: {title_b}\n{body_b}"
+    return system, user

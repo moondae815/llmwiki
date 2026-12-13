@@ -95,6 +95,11 @@ def merged(body: str, summary: str = "요약", conflict: bool = False, reason: s
     return {"body": body, "summary": summary, "conflict_detected": conflict, "conflict_reason": reason}
 
 
+def cross(*items: tuple[str, str, str]) -> dict[str, Any]:
+    """문서 비교 응답을 만든다. items는 (quote_a, quote_b, reason)."""
+    return {"conflicts": [{"quote_a": a, "quote_b": b, "reason": r} for a, b, r in items]}
+
+
 @pytest.fixture
 def ws(tmp_path: Any) -> Iterator[SimpleNamespace]:
     """원본·위키 디렉터리와 DB를 갖춘 작업 공간을 제공한다(종료 시 DB를 닫는다).
