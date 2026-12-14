@@ -10,28 +10,30 @@
 |---|---|---|
 | 이 저장소 | 인터넷 되는 PC | `docs/airgap-trial/` 포함 |
 | `wheelhouse/` 폴더 | 인터넷 되는 PC | 아래 명령으로 만든다 |
-| Python 설치 파일 | python.org | 폐쇄망 PC에 Python 3.11~3.13이 없을 때만 |
+| Python 설치 파일 | python.org | 폐쇄망 PC에 Python 3.11~3.14가 없을 때만 |
 | Ollama와 모델 | 이미 폐쇄망에 있다면 생략 | |
 
-`wheelhouse/`는 폐쇄망 PC의 파이썬 버전을 몰라도 되도록 3.11, 3.12, 3.13용을 한 폴더에 받는다(약 14MB).
+`wheelhouse/`는 폐쇄망 PC의 파이썬 버전을 몰라도 되도록 3.11, 3.12, 3.13, 3.14용을 한 폴더에 받는다(약 16MB).
 
 ```powershell
-foreach ($v in "3.11", "3.12", "3.13") {
+foreach ($v in "3.11", "3.12", "3.13", "3.14") {
     python -m pip download -r requirements.txt -d wheelhouse `
         --only-binary=:all: --platform win_amd64 --python-version $v --implementation cp
 }
 ```
 
+시험할 폐쇄망 PC의 파이썬은 3.14.4다. 그 PC에만 설치한다면 목록을 `"3.14"` 하나로 줄여도 된다(약 9MB).
+
 ## 1. 설치 확인
 
 ```powershell
-python --version        # 3.11, 3.12, 3.13 가운데 하나여야 한다. 명령이 없으면 py --version 을 써 본다
+python --version        # 3.11~3.14 가운데 하나여야 한다(시험할 PC는 3.14.4). 명령이 없으면 py --version 을 써 본다
 python -m pip install --no-index --find-links wheelhouse -r requirements.txt
 python -m pytest -q     # 460개쯤 통과, 2개 건너뜀
 ```
 
 - `python`이 없고 `py`만 있으면 아래 명령의 `python`을 모두 `py`로 바꾼다.
-- 버전이 3.10 이하이거나 3.14 이상이면 설치가 실패한다. 반입한 설치 파일로 3.11~3.13을 설치한다.
+- 버전이 3.11~3.14가 아니면 `wheelhouse/`에 맞는 휠이 없어 설치가 실패한다. 반입한 설치 파일로 3.11~3.14를 설치한다.
 
 ## 2. 모델 준비
 
